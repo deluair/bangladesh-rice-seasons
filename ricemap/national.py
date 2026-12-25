@@ -98,6 +98,8 @@ def build_train_set(tile_ids: list[str], comp_dir: Path, labels_dir: Path, per_t
             x, y = x[idx], y[idx]
         xs.append(x)
         ys.append(y)
+    if not xs:
+        raise RuntimeError(f"No training tiles could be loaded from {comp_dir} and {labels_dir}")
     return np.concatenate(xs), np.concatenate(ys)
 
 
@@ -110,7 +112,7 @@ def evaluate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir: 
     model, means, stds, extra = load_checkpoint(model_path)
     dev = next(model.parameters()).device
     model.eval()
-    thr = torch.tensor(extra.get("thresholds", [0.5, 0.5, 0.5]), device=dev)
+    thr = torch.tensor(extra.get("thresholds", [0.5, 0.5, 0.5]), dtype=torch.float32, device=dev)
     cm = {s: {"tp": 0, "fp": 0, "fn": 0, "tn": 0} for s in SEASONS}
     n_pix = 0
     for tid in tile_ids:
@@ -131,7 +133,7 @@ def evaluate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir: 
                 cm[s]["fp"] += int((p[:, k] & ~t[:, k]).sum())
                 cm[s]["fn"] += int((~p[:, k] & t[:, k]).sum())
                 cm[s]["tn"] += int((~p[:, k] & ~t[:, k]).sum())
-    res = {"pixels": n_pix, "tiles": len(tile_ids), "thresholds": thr.cpu().tolist()}
+    res = {"pixels": n_pix, "tiles": len(tile_ids), "thresholds": [round(float(v), 4) for v in thr.cpu().tolist()]}
     for s, c in cm.items():
         tp, fp, fn = c["tp"], c["fp"], c["fn"]
         res[s] = {
@@ -150,10 +152,12 @@ def calibrate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir:
 
     from ricemap.model import load_checkpoint
 
-    model, means, stds, extra = load_checkpoint(model_path)
+    model, means, stds, _extra = load_checkpoint(model_path)
     dev = next(model.parameters()).device
     grid = np.round(np.arange(0.05, 0.951, 0.05), 2)
-    tp = np.zeros((len(grid), 3)); fp = np.zeros((len(grid), 3)); fn = np.zeros((len(grid), 3))
+    tp = np.zeros((len(grid), 3))
+    fp = np.zeros((len(grid), 3))
+    fn = np.zeros((len(grid), 3))
     for tid in tile_ids:
         try:
             x, y = tile_pixels(comp_dir, labels_dir, tid)
@@ -167,18 +171,28 @@ def calibrate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir:
             t = y[i : i + 65536].astype(bool)
             for g, th in enumerate(grid):
                 p = pr >= th
-                tp[g] += (p & t).sum(0); fp[g] += (p & ~t).sum(0); fn[g] += (~p & t).sum(0)
+                tp[g] += (p & t).sum(0)
+                fp[g] += (p & ~t).sum(0)
+                fn[g] += (~p & t).sum(0)
     if (tp[0] + fn[0]).min() == 0:
         log(f"calibrate: no validation positives for {model_path.name}, keeping 0.5")
         return [0.5, 0.5, 0.5]
     iou = tp / np.maximum(tp + fp + fn, 1)
     best = [float(grid[int(np.argmax(iou[:, k]))]) for k in range(3)]
     payload = torch.load(model_path, map_location="cpu", weights_only=False)
-    payload["extra_meta"] = {**payload.get("extra_meta", {}), "thresholds": best,
-                             "val_iou_at_threshold": [round(float(iou[:, k].max()), 4) for k in range(3)],
-                             "val_iou_at_0.5": [round(float(iou[int(np.where(grid == 0.5)[0][0]), k]), 4) for k in range(3)]}
+    idx_half = int(np.where(grid == 0.5)[0][0])
+    payload["extra_meta"] = {
+        **payload.get("extra_meta", {}),
+        "thresholds": best,
+        "val_iou_at_threshold": [round(float(iou[:, k].max()), 4) for k in range(3)],
+        "val_iou_at_0.5": [round(float(iou[idx_half, k]), 4) for k in range(3)],
+    }
     torch.save(payload, model_path)
-    log(f"calibrated {model_path.name}: thresholds {best}, val IoU {payload['extra_meta']['val_iou_at_threshold']} (at 0.5: {payload['extra_meta']['val_iou_at_0.5']})")
+    log(
+        f"calibrated {model_path.name}: thresholds {best}, "
+        f"val IoU {payload['extra_meta']['val_iou_at_threshold']} "
+        f"(at 0.5: {payload['extra_meta']['val_iou_at_0.5']})"
+    )
     return best
 
 
@@ -187,7 +201,22 @@ def main() -> None:
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--labels-raw", type=Path, required=True)
     ap.add_argument("--bbs-csv", type=Path, required=True)
-    ap.add_argument("--stage", default="all", choices=["all", "grid", "composite17", "labels", "train", "calibrate", "eval", "stream", "reinfer", "aggregate"])
+    ap.add_argument(
+        "--stage",
+        default="all",
+        choices=[
+            "all",
+            "grid",
+            "composite17",
+            "labels",
+            "train",
+            "calibrate",
+            "eval",
+            "stream",
+            "reinfer",
+            "aggregate",
+        ],
+    )
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--per-tile", type=int, default=100_000)
@@ -202,7 +231,11 @@ def main() -> None:
     comp, lab, models, pred, agg = (work / d for d in ["composites", "labels", "models", "predictions", "aggregates"])
     for d in (comp, lab, models, pred, agg):
         d.mkdir(parents=True, exist_ok=True)
-    stages = ["grid", "composite17", "labels", "train", "calibrate", "eval", "stream", "aggregate"] if a.stage == "all" else [a.stage]
+    stages = (
+        ["grid", "composite17", "labels", "train", "calibrate", "eval", "stream", "aggregate"]
+        if a.stage == "all"
+        else [a.stage]
+    )
 
     tiles = load_tiles(work, a.labels_raw)
     if a.limit:
@@ -218,8 +251,10 @@ def main() -> None:
     if "composite17" in stages:
         done = run_pool(_composite, [(d, TRAIN_YEAR, str(comp), a.threads) for d in tds], a.procs, "composite 2017")
         with open(work / "composite_times.jsonl", "a") as f:
-            for tid, yr, sec in done:
-                f.write(json.dumps({"tile": tid, "year": yr, "seconds": round(sec, 1)}) + "\n")
+            f.writelines(
+                json.dumps({"tile": tid, "year": yr, "seconds": round(sec, 1)}) + "\n"
+                for tid, yr, sec in done
+            )
 
     if "labels" in stages:
         run_pool(_labels, [(d, str(a.labels_raw), str(lab)) for d in tds], a.procs, "labels")
@@ -235,15 +270,38 @@ def main() -> None:
         )
 
         x, y = build_train_set(splits["train"], comp, lab, a.per_tile, seed=42)
-        log(f"train set: {len(x):,} pixels from {len(splits['train'])} tiles; positive rates {y.mean(axis=0).round(4).tolist()}")
+        log(
+            f"train set: {len(x):,} pixels from {len(splits['train'])} tiles; "
+            f"positive rates {y.mean(axis=0).round(4).tolist()}"
+        )
         means, stds = compute_normalization_stats(np.array_split(x, max(1, len(x) // 1_000_000)))
-        log(f"float64 stats: VV mean {means[0,0,0]:.3f} sd {stds[0,0,0]:.3f}; VH mean {means[0,0,1]:.3f} sd {stds[0,0,1]:.3f}")
+        log(
+            f"float64 stats: VV mean {means[0, 0, 0]:.3f} sd {stds[0, 0, 0]:.3f}; "
+            f"VH mean {means[0, 0, 1]:.3f} sd {stds[0, 0, 1]:.3f}"
+        )
         xn = ((x.astype(np.float32) - means) / stds).astype(np.float32)
         del x
-        meta = {"train_pixels": int(len(xn)), "train_tiles": len(splits["train"]), "per_tile": a.per_tile,
-                "epochs": a.epochs, "batch_size": a.batch_size, "samples_per_epoch": a.samples_per_epoch}
-        for name, model, path in [("cnn", TemporalRiceCNN(), cnn_p), ("logistic_regression", BaselineLogisticRegression(), lr_p)]:
-            r = train_model(model, xn, y, epochs=a.epochs, batch_size=a.batch_size, samples_per_epoch=a.samples_per_epoch)
+        meta = {
+            "train_pixels": len(xn),
+            "train_tiles": len(splits["train"]),
+            "per_tile": a.per_tile,
+            "epochs": a.epochs,
+            "batch_size": a.batch_size,
+            "samples_per_epoch": a.samples_per_epoch,
+        }
+        model_specs = [
+            ("cnn", TemporalRiceCNN(), cnn_p),
+            ("logistic_regression", BaselineLogisticRegression(), lr_p),
+        ]
+        for name, model, path in model_specs:
+            r = train_model(
+                model,
+                xn,
+                y,
+                epochs=a.epochs,
+                batch_size=a.batch_size,
+                samples_per_epoch=a.samples_per_epoch,
+            )
             log(f"{name}: trained in {r['train_time_seconds']} s, final loss {r['history'][-1]['loss']:.4f}")
             save_checkpoint(model, means, stds, name, path, extra_meta={**meta, "history": r["history"]})
         del xn
@@ -269,7 +327,7 @@ def main() -> None:
                 futs = {ex.submit(_composite, (d, yr, str(comp), a.threads)): d for d in todo}
                 for i, f in enumerate(as_completed(futs), 1):
                     try:
-                        tid, _, sec = f.result()
+                        tid, _, _sec = f.result()
                     except Exception as e:  # noqa: BLE001
                         log(f"composite {futs[f]['tile_id']} {yr} failed: {e!r}")
                         continue
@@ -301,12 +359,20 @@ def main() -> None:
             tifs = sorted(pred.glob(f"*_{yr}_rice_20m.tif"))
             if not tifs:
                 continue
-            aggregate_rice_area_by_admin(tifs, "ADM2", yr, cache_dir=work / "geoboundaries", out_csv=agg / f"district_area_{yr}.csv")
-            aggregate_rice_area_by_admin(tifs, "ADM3", yr, cache_dir=work / "geoboundaries", out_csv=agg / f"upazila_area_{yr}.csv")
+            aggregate_rice_area_by_admin(
+                tifs, "ADM2", yr, cache_dir=work / "geoboundaries", out_csv=agg / f"district_area_{yr}.csv"
+            )
+            aggregate_rice_area_by_admin(
+                tifs, "ADM3", yr, cache_dir=work / "geoboundaries", out_csv=agg / f"upazila_area_{yr}.csv"
+            )
             if yr in (2022, 2023):
-                validate_district_predictions(agg / f"district_area_{yr}.csv", a.bbs_csv, yr,
-                                              out_csv=agg / f"validation_{yr}.csv",
-                                              name_map_csv=agg / "district_name_map.csv")
+                validate_district_predictions(
+                    agg / f"district_area_{yr}.csv",
+                    a.bbs_csv,
+                    yr,
+                    out_csv=agg / f"validation_{yr}.csv",
+                    name_map_csv=agg / "district_name_map.csv",
+                )
         log("aggregate done")
 
     log("finished")

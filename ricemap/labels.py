@@ -78,16 +78,18 @@ def extract_tile_labels(
 
     for season in SEASONS:
         label_file = labels_dir / f"{season}_BGD_2017_V1.tif"
-        assert label_file.exists(), f"Label file not found: {label_file}"
+        if not label_file.exists():
+            raise FileNotFoundError(f"Label file not found: {label_file}")
 
         with rasterio.open(label_file) as src:
-            # Read window covering tile bbox with 1 pixel margin to avoid edge artifacts
-            src_win = win_from_bounds(*tile.bbox, src.transform).round_offsets()
-            src_data = src.read(1, window=src_win)
+            # Read boundless window covering tile bbox so border tiles extending past the
+            # raster edge keep an exact shape/transform match, filling outside cells with nodata.
+            nodata = src.nodata if src.nodata is not None else -128
+            src_win = win_from_bounds(*tile.bbox, src.transform).round_offsets().round_lengths()
+            src_data = src.read(1, window=src_win, boundless=True, fill_value=nodata)
             win_transform = rasterio.windows.transform(src_win, src.transform)
 
             # Map values: 100 -> 1.0 (rice), 0 -> 0.0 (non-rice), nodata -> NaN
-            nodata = src.nodata if src.nodata is not None else -128
             binary_10m = np.where(
                 src_data == 100,
                 1.0,

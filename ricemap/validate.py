@@ -27,7 +27,7 @@ GEOBOUNDARIES_TO_BBS_DISTRICTS: dict[str, str] = {
     "Brahamanbaria": "Brahmanbaria",
     "Chittagong": "Chattogram",
     "Comilla": "Cumilla",
-    "Cox's Bazar": "Cox’s Bazar",  # ascii apostrophe to right curly apostrophe \u2019
+    "Cox's Bazar": "Cox\u2019s Bazar",  # ascii apostrophe to right curly apostrophe \u2019
     "Jessore": "Jashore",
     "Jhalokati": "Jhallokati",
     "Khagrachhari": "Khagrachari",
@@ -84,7 +84,8 @@ def load_bbs_season_totals(bbs_csv_path: str | Path) -> pd.DataFrame:
     df = pd.read_csv(bbs_csv_path)
     df = df[df["district"].str.strip().str.upper() != "BANGLADESH"]
     totals = df[df["table_title"].str.contains("total", case=False, na=False)]
-    assert not totals.duplicated(["season", "year", "district"]).any(), "one total row per district expected"
+    if totals.duplicated(["season", "year", "district"]).any():
+        raise ValueError("Expected one printed total row per (season, year, district)")
     return totals[["season", "year", "district", "area_ha"]].reset_index(drop=True)
 
 

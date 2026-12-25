@@ -71,9 +71,14 @@ def make_tile_id(min_lon: float, min_lat: float) -> str:
 
 
 def parse_tile_id(tile_id: str) -> tuple[float, float, float, float]:
-    parts = tile_id.replace("tile_", "").split("_")
-    min_lon = float(parts[0])
-    min_lat = float(parts[1])
+    parts = tile_id.removeprefix("tile_").split("_")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid tile_id {tile_id!r}; expected '<min_lon>_<min_lat>'")
+    try:
+        min_lon = float(parts[0])
+        min_lat = float(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"Invalid tile_id {tile_id!r}; coordinates must be numeric") from exc
     return (
         round(min_lon, 4),
         round(min_lat, 4),
@@ -92,8 +97,8 @@ def generate_national_grid(
     i.e. every tile that touches the Bangladesh label footprint.
     """
     min_lon, min_lat, max_lon, max_lat = BANGLADESH_BBOX
-    lon_bins = np.arange(min_lon, max_lon + 1e-6, GRID_RESOLUTION_DEG)
-    lat_bins = np.arange(min_lat, max_lat + 1e-6, GRID_RESOLUTION_DEG)
+    lon_bins = np.arange(min_lon, max_lon - 1e-6, GRID_RESOLUTION_DEG)
+    lat_bins = np.arange(min_lat, max_lat - 1e-6, GRID_RESOLUTION_DEG)
 
     tiles: list[Tile] = []
 
@@ -113,7 +118,13 @@ def generate_national_grid(
                     boro_pixels = int((data == 100).sum())
                     # Keep every tile that touches the label footprint (Bangladesh), not only
                     # tiles with 2017 Boro, so district totals cover the whole country.
-                    if int((data != src.nodata).sum()) > 0:
+                    if src.nodata is None:
+                        valid_pixels = int(data.size)
+                    elif isinstance(src.nodata, float) and np.isnan(src.nodata):
+                        valid_pixels = int(np.isfinite(data).sum())
+                    else:
+                        valid_pixels = int((data != src.nodata).sum())
+                    if valid_pixels > 0:
                         t = Tile(
                             tile_id=make_tile_id(lon, lat),
                             min_lon=round(float(lon), 4),

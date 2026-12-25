@@ -35,6 +35,40 @@ def assign_items_to_bins(items: list[Any], year: int) -> dict[int, list[Any]]:
     return binned
 
 
+def compute_bin_median(arrays: list[np.ndarray]) -> np.ndarray:
+    """Compute elementwise nanmedian without emitting All-NaN slice warnings."""
+    if len(arrays) == 1:
+        return arrays[0].astype(np.float32, copy=False)
+    stack = np.stack(arrays, axis=0)
+    out = np.full(stack.shape[1:], np.nan, dtype=np.float32)
+    valid = np.any(np.isfinite(stack), axis=0)
+    if np.any(valid):
+        out[valid] = np.nanmedian(stack[:, valid], axis=0)
+    return out
+
+
+def interpolate_temporal_gaps(data_pixels: np.ndarray, fallback_db: float = -20.0) -> np.ndarray:
+    """Fill NaN gaps along axis 1 (time) via 1D linear interpolation per pixel and channel."""
+    num_bins = data_pixels.shape[1]
+    time_indices = np.arange(num_bins)
+    filled_data = data_pixels.copy()
+
+    for c in range(filled_data.shape[2]):
+        ch_data = filled_data[:, :, c]
+        nan_rows = np.where(np.isnan(ch_data).any(axis=1))[0]
+        for r in nan_rows:
+            row = ch_data[r]
+            valid = np.isfinite(row)
+            if valid.sum() == 0:
+                row[:] = fallback_db
+            else:
+                row[:] = np.interp(time_indices, time_indices[valid], row[valid])
+            ch_data[r] = row
+        filled_data[:, :, c] = ch_data
+
+    return filled_data
+
+
 def build_tile_timeseries(
     tile: Tile,
     year: int,
@@ -110,15 +144,10 @@ def build_tile_timeseries(
     for b in range(NUM_BINS):
         vv_list = bin_vvs[b]
         vh_list = bin_vhs[b]
-        if len(vv_list) == 1:
-            composites[b, 0] = vv_list[0]
-        elif len(vv_list) > 1:
-            composites[b, 0] = np.nanmedian(np.stack(vv_list, axis=0), axis=0)
-
-        if len(vh_list) == 1:
-            composites[b, 1] = vh_list[0]
-        elif len(vh_list) > 1:
-            composites[b, 1] = np.nanmedian(np.stack(vh_list, axis=0), axis=0)
+        if vv_list:
+            composites[b, 0] = compute_bin_median(vv_list)
+        if vh_list:
+            composites[b, 1] = compute_bin_median(vh_list)
 
     t_fetch = time.time() - t_fetch0
 
@@ -144,26 +173,12 @@ def build_tile_timeseries(
 
     # 1D Linear temporal interpolation
     t_interp0 = time.time()
-    time_indices = np.arange(NUM_BINS)
-    filled_data = data_pixels.copy()
-
-    for c in range(2):
-        ch_data = filled_data[:, :, c]
-        nan_rows = np.where(np.isnan(ch_data).any(axis=1))[0]
-        for r in nan_rows:
-            row = ch_data[r]
-            valid = np.isfinite(row)
-            if valid.sum() == 0:
-                row[:] = -20.0  # Fallback background
-            else:
-                row[:] = np.interp(time_indices, time_indices[valid], row[valid])
-            ch_data[r] = row
-        filled_data[:, :, c] = ch_data
-
+    filled_data = interpolate_temporal_gaps(data_pixels)
     t_interp = time.time() - t_interp0
 
     # Verify no NaNs remain
-    assert not np.isnan(filled_data).any(), f"NaN values remain in {tile.tile_id} {year} time series!"
+    if np.isnan(filled_data).any():
+        raise RuntimeError(f"NaN values remain in {tile.tile_id} {year} time series!")
 
     # Coordinate grids
     row_grid, col_grid = np.indices((dst_height, dst_width), dtype=np.int16)

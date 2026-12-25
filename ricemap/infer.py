@@ -34,7 +34,7 @@ def run_tile_inference(
     """Run model inference on a tile-year time series and save 20m uint8 GeoTIFF.
 
     Output format:
-      - GeoTIFF named {tile_id}_{year}_prediction_20m.tif
+      - GeoTIFF named {tile_id}_{year}_rice_20m.tif
       - Data type: uint8
       - Bit 1: Aus, Bit 2: Aman, Bit 4: Boro
     """
@@ -57,15 +57,14 @@ def run_tile_inference(
     out_tif = out_dir / f"{tile_id}_{year}_rice_20m.tif"
     out_meta_json = out_dir / f"{tile_id}_{year}_prediction_metrics.json"
 
-    if out_tif.exists() and not force:
+    if out_tif.exists() and out_meta_json.exists() and not force:
         print(f"Prediction {out_tif.name} already exists. Skipping.")
-        if out_meta_json.exists():
-            with open(out_meta_json) as f:
-                return json.load(f)
+        with open(out_meta_json) as f:
+            return json.load(f)
 
     model, ch_means, ch_stds, extra = load_checkpoint(model_checkpoint, device=device)
     # Per-season thresholds chosen on the validation tiles; 0.5 if not calibrated.
-    thr = torch.tensor(extra.get("thresholds", [0.5, 0.5, 0.5]))
+    thr = torch.tensor(extra.get("thresholds", [0.5, 0.5, 0.5]), dtype=torch.float32)
     dev = next(model.parameters()).device
 
     # Normalize strictly using checkpoint float64-derived stats
@@ -80,7 +79,7 @@ def run_tile_inference(
             bx = X_t[i : i + batch_size].to(dev)
             logits = model(bx)
             probs = torch.sigmoid(logits)
-            # Binary threshold 0.5
+            # Apply per-season calibrated thresholds
             bin_preds = (probs >= thr.to(probs.device)).cpu().numpy().astype(np.uint8)
             preds_list.append(bin_preds)
 

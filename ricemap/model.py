@@ -165,7 +165,8 @@ def spatial_tile_split(
     seed: int = 42,
 ) -> dict[str, list[str]]:
     """Partition tiles into train, validation, and test sets by tile (never by pixel)."""
-    assert abs((train_ratio + val_ratio + test_ratio) - 1.0) < 1e-5
+    if min(train_ratio, val_ratio, test_ratio) < 0 or abs((train_ratio + val_ratio + test_ratio) - 1.0) >= 1e-5:
+        raise ValueError("train_ratio, val_ratio, and test_ratio must be non-negative and sum to 1.0")
     rng = random.Random(seed)
     shuffled = sorted(tile_ids)
     rng.shuffle(shuffled)
@@ -208,6 +209,9 @@ def compute_normalization_stats(
         sum_sq_vals += (arr_f64**2).sum(axis=(0, 1), keepdims=True)
         total_elements += n
 
+    if total_elements == 0:
+        raise ValueError("train_arrays must contain at least one observation")
+
     mean_f64 = sum_vals / total_elements
     var_f64 = (sum_sq_vals / total_elements) - (mean_f64**2)
     std_f64 = np.sqrt(np.maximum(var_f64, 1e-12)) + 1e-6
@@ -238,8 +242,9 @@ def train_model(
 
     n_train = train_data.shape[0]
 
-    # Pre-transpose train data to (batch, 2, 30)
-    X_train_t = torch.from_numpy(np.ascontiguousarray(np.transpose(train_data, (0, 2, 1))))
+    # Pre-transpose train data to (batch, 2, 30) in float32 for CPU/MPS/CUDA safety
+    train_f32 = train_data.astype(np.float32, copy=False)
+    X_train_t = torch.from_numpy(np.ascontiguousarray(np.transpose(train_f32, (0, 2, 1))))
     y_train_t = torch.from_numpy(np.ascontiguousarray(train_labels.astype(np.float32)))
 
     history: list[dict[str, float]] = []
@@ -279,7 +284,8 @@ def train_model(
     if val_data is not None and val_labels is not None:
         model.eval()
         n_val = val_data.shape[0]
-        X_val_t = torch.from_numpy(np.ascontiguousarray(np.transpose(val_data, (0, 2, 1))))
+        val_f32 = val_data.astype(np.float32, copy=False)
+        X_val_t = torch.from_numpy(np.ascontiguousarray(np.transpose(val_f32, (0, 2, 1))))
         val_preds = []
 
         with torch.no_grad():
@@ -333,7 +339,7 @@ def load_checkpoint(
         model: nn.Module = TemporalRiceCNN()
     elif model_type == "transformer":
         model = TemporalRiceTransformer()
-    elif model_type == "logistic_regression":
+    elif model_type in ("logistic_regression", "baseline"):
         model = BaselineLogisticRegression()
     else:
         raise ValueError(f"Unknown model type: {model_type}")

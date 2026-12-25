@@ -41,7 +41,8 @@ def fetch_admin_boundaries(
     Records the license field exactly as returned by the API.
     Returns (geojson_dict, api_metadata_dict).
     """
-    assert level in ("ADM2", "ADM3"), f"Unsupported level: {level}"
+    if level not in ("ADM2", "ADM3"):
+        raise ValueError(f"Unsupported level: {level}")
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -125,7 +126,8 @@ def aggregate_rice_area_by_admin(
 
     for tif_p in pred_tifs:
         tif_p = Path(tif_p)
-        assert tif_p.exists(), f"Prediction file not found: {tif_p}"
+        if not tif_p.exists():
+            raise FileNotFoundError(f"Prediction file not found: {tif_p}")
 
         with rasterio.open(tif_p) as src:
             data = src.read(1)
@@ -136,6 +138,8 @@ def aggregate_rice_area_by_admin(
             # Neighbouring tile grids overlap; count each pixel in exactly one tile.
             tile_id = "_".join(tif_p.name.split("_")[:2])
             own = own_cell_mask(tile_id, t_transform, t_shape)
+            if src.nodata is not None:
+                own &= data != src.nodata
             # True ground area of a 20 m UTM pixel: 0.04 ha divided by the UTM areal scale
             # factor at the tile centre (1.002 to 1.006 across Bangladesh).
             lon0, lat0, lon1, lat1 = parse_tile_id(tile_id)
@@ -146,7 +150,7 @@ def aggregate_rice_area_by_admin(
             aus_mask = (data & 1) > 0
             aman_mask = (data & 2) > 0
             boro_mask = (data & 4) > 0
-            any_mask = data > 0
+            any_mask = (data & 7) > 0
 
             # Find overlapping admin units
             for u in admin_units:
@@ -160,13 +164,16 @@ def aggregate_rice_area_by_admin(
                     continue
 
                 # Rasterize polygon into tile grid
-                poly_mask = rasterize(
-                    [(clipped_geom, 1)],
-                    out_shape=t_shape,
-                    transform=t_transform,
-                    fill=0,
-                    dtype=np.uint8,
-                ) == 1
+                poly_mask = (
+                    rasterize(
+                        [(clipped_geom, 1)],
+                        out_shape=t_shape,
+                        transform=t_transform,
+                        fill=0,
+                        dtype=np.uint8,
+                    )
+                    == 1
+                )
                 poly_mask &= own
 
                 n_poly_pix = int(poly_mask.sum())
@@ -174,13 +181,21 @@ def aggregate_rice_area_by_admin(
                     continue
 
                 sid = u["shapeID"]
+                n_aus = int((poly_mask & aus_mask).sum())
+                n_aman = int((poly_mask & aman_mask).sum())
+                n_boro = int((poly_mask & boro_mask).sum())
+                n_any = int((poly_mask & any_mask).sum())
+
                 counts[sid]["total_pixels"] += n_poly_pix
-                counts[sid]["Aus"] += int((poly_mask & aus_mask).sum())
-                counts[sid]["Aman"] += int((poly_mask & aman_mask).sum())
-                counts[sid]["Boro"] += int((poly_mask & boro_mask).sum())
-                counts[sid]["any_rice"] += int((poly_mask & any_mask).sum())
-                for k in ("Aus", "Aman", "Boro", "any_rice"):
-                    areas[sid][k] += int((poly_mask & {"Aus": aus_mask, "Aman": aman_mask, "Boro": boro_mask, "any_rice": any_mask}[k]).sum()) * px_ha
+                counts[sid]["Aus"] += n_aus
+                counts[sid]["Aman"] += n_aman
+                counts[sid]["Boro"] += n_boro
+                counts[sid]["any_rice"] += n_any
+
+                areas[sid]["Aus"] += n_aus * px_ha
+                areas[sid]["Aman"] += n_aman * px_ha
+                areas[sid]["Boro"] += n_boro * px_ha
+                areas[sid]["any_rice"] += n_any * px_ha
                 areas[sid]["total"] += n_poly_pix * px_ha
 
     # Build results table

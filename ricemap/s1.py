@@ -47,6 +47,15 @@ def query_s1_scenes(
     return items
 
 
+def linear_power_to_db(raw_linear: np.ndarray, min_power: float = 1e-5) -> np.ndarray:
+    """Convert linear backscatter power to decibels, clamping positives to min_power (-50 dB)."""
+    valid_src = np.isfinite(raw_linear) & (raw_linear > 0)
+    db_data = np.full(raw_linear.shape, np.nan, dtype=np.float32)
+    clamped = np.maximum(raw_linear[valid_src], min_power)
+    db_data[valid_src] = 10.0 * np.log10(clamped)
+    return db_data
+
+
 def fetch_s1_band_20m(
     item: Any,
     band: str,
@@ -81,7 +90,10 @@ def fetch_s1_band_20m(
             ), rasterio.open(url) as src:
                 src_bounds = transform_bounds("EPSG:4326", src.crs, bbox[0], bbox[1], bbox[2], bbox[3])
                 src_win = win_from_bounds(*src_bounds, src.transform)
-                src_win_clipped = src_win.intersection(Window(0, 0, src.width, src.height))
+                try:
+                    src_win_clipped = src_win.intersection(Window(0, 0, src.width, src.height))
+                except rasterio.errors.WindowError:
+                    return None
 
                 if src_win_clipped.width <= 0 or src_win_clipped.height <= 0:
                     return None
@@ -99,10 +111,7 @@ def fetch_s1_band_20m(
                 )
 
                 # Filter valid non-negative values and convert to dB
-                valid_src = np.isfinite(raw_linear) & (raw_linear > 0)
-                db_data = np.full((out_h, out_w), np.nan, dtype=np.float32)
-                clamped = np.maximum(raw_linear[valid_src], 1e-5)
-                db_data[valid_src] = 10.0 * np.log10(clamped)
+                db_data = linear_power_to_db(raw_linear)
 
                 # Window affine transform scaled for overview
                 win_trans = rasterio.windows.transform(src_win_clipped, src.transform)
