@@ -8,6 +8,7 @@ to fill any missing acquisitions. Stored as compressed float16 npz arrays.
 from __future__ import annotations
 
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -28,7 +29,11 @@ def assign_items_to_bins(items: list[Any], year: int) -> dict[int, list[Any]]:
     start_dt = datetime(year, 1, 1, tzinfo=timezone.utc)
     binned: dict[int, list[Any]] = {b: [] for b in range(NUM_BINS)}
     for it in items:
-        days = (it.datetime - start_dt).total_seconds() / 86400.0
+        dt = getattr(it, "datetime", None)
+        if dt is None:
+            continue
+        dt_utc = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        days = (dt_utc - start_dt).total_seconds() / 86400.0
         b = int(days // BIN_DAYS)
         if 0 <= b < NUM_BINS:
             binned[b].append(it)
@@ -37,6 +42,8 @@ def assign_items_to_bins(items: list[Any], year: int) -> dict[int, list[Any]]:
 
 def compute_bin_median(arrays: list[np.ndarray]) -> np.ndarray:
     """Compute elementwise nanmedian without emitting All-NaN slice warnings."""
+    if not arrays:
+        raise ValueError("arrays must contain at least one 2D array")
     if len(arrays) == 1:
         return arrays[0].astype(np.float32, copy=False)
     stack = np.stack(arrays, axis=0)
@@ -48,22 +55,58 @@ def compute_bin_median(arrays: list[np.ndarray]) -> np.ndarray:
 
 
 def interpolate_temporal_gaps(data_pixels: np.ndarray, fallback_db: float = -20.0) -> np.ndarray:
-    """Fill NaN gaps along axis 1 (time) via 1D linear interpolation per pixel and channel."""
-    num_bins = data_pixels.shape[1]
-    time_indices = np.arange(num_bins)
-    filled_data = data_pixels.copy()
+    """Fill non-finite gaps along axis 1 (time) via vectorized 1D linear interpolation.
 
-    for c in range(filled_data.shape[2]):
+    Equivalent to per-pixel ``np.interp`` (constant edge clamping at leading/trailing gaps)
+    with ``fallback_db`` for rows where every time step in a channel is non-finite.
+    """
+    if data_pixels.ndim != 3:
+        raise ValueError(f"Expected 3D array [pixels, time, channels], got shape {data_pixels.shape}")
+    filled_data = data_pixels.copy()
+    n_pix, num_bins, n_ch = filled_data.shape
+    if n_pix == 0 or num_bins == 0:
+        return filled_data
+
+    time_idx = np.arange(num_bins, dtype=np.int64)
+
+    for c in range(n_ch):
         ch_data = filled_data[:, :, c]
-        nan_rows = np.where(np.isnan(ch_data).any(axis=1))[0]
-        for r in nan_rows:
-            row = ch_data[r]
-            valid = np.isfinite(row)
-            if valid.sum() == 0:
-                row[:] = fallback_db
-            else:
-                row[:] = np.interp(time_indices, time_indices[valid], row[valid])
-            ch_data[r] = row
+        valid = np.isfinite(ch_data)
+        bad_rows = np.where(~valid.all(axis=1))[0]
+        if bad_rows.size == 0:
+            continue
+
+        sub = ch_data[bad_rows].astype(np.float64, copy=True)
+        sub_valid = valid[bad_rows]
+        all_missing = ~sub_valid.any(axis=1)
+
+        if all_missing.any():
+            sub[all_missing] = fallback_db
+
+        has_valid = ~all_missing
+        if has_valid.any():
+            sv = sub[has_valid]
+            vv = sub_valid[has_valid]
+            idx = np.broadcast_to(time_idx, sv.shape)
+
+            # Nearest valid observation to the left and right of every bin
+            prev_idx = np.maximum.accumulate(np.where(vv, idx, -1), axis=1)
+            next_idx = np.minimum.accumulate(np.where(vv, idx, num_bins)[:, ::-1], axis=1)[:, ::-1]
+
+            # Clamp leading gaps to first valid value and trailing gaps to last valid value
+            prev_clamped = np.where(prev_idx < 0, next_idx, prev_idx)
+            next_clamped = np.where(next_idx >= num_bins, prev_clamped, next_idx)
+
+            left_val = np.take_along_axis(sv, prev_clamped, axis=1)
+            right_val = np.take_along_axis(sv, next_clamped, axis=1)
+            span = np.maximum(next_clamped - prev_clamped, 1)
+            weight = (idx - prev_clamped) / span
+            interp_vals = left_val + weight * (right_val - left_val)
+
+            sv = np.where(vv, sv, interp_vals)
+            sub[has_valid] = sv
+
+        ch_data[bad_rows] = sub.astype(ch_data.dtype, copy=False)
         filled_data[:, :, c] = ch_data
 
     return filled_data
@@ -157,8 +200,8 @@ def build_tile_timeseries(
     data_pixels = composites_hwbc.reshape((total_pixels, NUM_BINS, 2))
 
     # Gap analysis
-    vv_nans = np.isnan(data_pixels[:, :, 0]).sum(axis=1)
-    vh_nans = np.isnan(data_pixels[:, :, 1]).sum(axis=1)
+    vv_nans = (~np.isfinite(data_pixels[:, :, 0])).sum(axis=1)
+    vh_nans = (~np.isfinite(data_pixels[:, :, 1])).sum(axis=1)
 
     any_gap_mask = (vv_nans > 0) | (vh_nans > 0)
     any_gap_count = int(any_gap_mask.sum())
@@ -176,12 +219,13 @@ def build_tile_timeseries(
     filled_data = interpolate_temporal_gaps(data_pixels)
     t_interp = time.time() - t_interp0
 
-    # Verify no NaNs remain
-    if np.isnan(filled_data).any():
-        raise RuntimeError(f"NaN values remain in {tile.tile_id} {year} time series!")
+    # Verify no non-finite values remain
+    if not np.isfinite(filled_data).all():
+        raise RuntimeError(f"Non-finite values remain in {tile.tile_id} {year} time series!")
 
-    # Coordinate grids
-    row_grid, col_grid = np.indices((dst_height, dst_width), dtype=np.int16)
+    # Coordinate grids (avoid int16 overflow on oversized custom grids)
+    coord_dtype = np.int16 if max(dst_height, dst_width) <= np.iinfo(np.int16).max else np.int32
+    row_grid, col_grid = np.indices((dst_height, dst_width), dtype=coord_dtype)
     row_flat = row_grid.ravel()
     col_flat = col_grid.ravel()
 
@@ -212,17 +256,24 @@ def build_tile_timeseries(
         },
     }
 
-    np.savez_compressed(
-        out_npz,
-        data=data_fp16,
-        row=row_flat,
-        col=col_flat,
-        dst_crs=dst_crs,
-        dst_transform=np.array(dst_transform)[:6],
-        dst_shape=np.array([dst_height, dst_width]),
-        gap_share=np.float32(any_gap_share),
-        metadata=json.dumps(meta_dict),
-    )
+    tmp_npz = out_dir / f".{out_npz.name}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_npz, "wb") as f:
+            np.savez_compressed(
+                f,
+                data=data_fp16,
+                row=row_flat,
+                col=col_flat,
+                dst_crs=dst_crs,
+                dst_transform=np.array(dst_transform)[:6],
+                dst_shape=np.array([dst_height, dst_width]),
+                gap_share=np.float32(any_gap_share),
+                metadata=json.dumps(meta_dict),
+            )
+        os.replace(tmp_npz, out_npz)
+    finally:
+        if tmp_npz.exists():
+            tmp_npz.unlink()
     t_save = time.time() - t_save0
 
     file_size_bytes = out_npz.stat().st_size

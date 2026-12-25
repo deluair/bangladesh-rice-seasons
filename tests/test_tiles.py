@@ -1,4 +1,4 @@
-"""Tests for ricemap.tiles: grid tiling, UTM snapping, and own-cell de-duplication."""
+"""Tests for ricemap.tiles: grid tiling, UTM snapping, own-cell partition, and geodesic scale."""
 
 from __future__ import annotations
 
@@ -8,20 +8,25 @@ from pathlib import Path
 import numpy as np
 import pytest
 import rasterio
-from pyproj import Transformer
-from rasterio.transform import from_bounds
+from pyproj import Geod, Proj, Transformer
+from rasterio.transform import Affine, from_bounds
+from shapely.geometry import Polygon
+from shapely.ops import transform as shp_transform
 
 from ricemap.tiles import (
     BANGLADESH_BBOX,
     GRID_RESOLUTION_DEG,
     TARGET_CRS,
     TARGET_RES_M,
+    extract_tile_id_from_filename,
     generate_national_grid,
     get_tile_by_id,
     make_tile_id,
     own_cell_mask,
     parse_tile_id,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_tile_id_roundtrip_and_validation() -> None:
@@ -30,26 +35,46 @@ def test_tile_id_roundtrip_and_validation() -> None:
     assert parse_tile_id(tid) == (89.4, 24.2, 89.6, 24.4)
     assert parse_tile_id("tile_89.4_24.2") == (89.4, 24.2, 89.6, 24.4)
 
+    assert extract_tile_id_from_filename("89.4_24.2_2022_rice_20m.tif") == "89.4_24.2"
+    assert extract_tile_id_from_filename("/tmp/pred/tile_89.4_24.2_2022_rice_20m.tif") == "89.4_24.2"
+
     with pytest.raises(ValueError, match="Invalid tile_id"):
         parse_tile_id("invalid")
     with pytest.raises(ValueError, match="numeric"):
         parse_tile_id("abc_def")
+    with pytest.raises(ValueError, match="finite"):
+        parse_tile_id("nan_24.2")
+    with pytest.raises(ValueError, match="finite"):
+        parse_tile_id("89.4_inf")
+    with pytest.raises(ValueError, match="Cannot extract tile_id"):
+        extract_tile_id_from_filename("single.tif")
 
 
-def test_tile_utm_grid_snapping() -> None:
-    tile = get_tile_by_id("90.2_23.6")
-    grid = tile.get_utm_grid()
+def test_tile_utm_grid_snapping_and_lattice_alignment() -> None:
+    t1 = get_tile_by_id("90.2_23.6")
+    t2 = get_tile_by_id("90.4_23.6")
+    g1 = t1.get_utm_grid()
+    g2 = t2.get_utm_grid()
 
-    assert grid["crs"] == TARGET_CRS
-    assert grid["res"] == TARGET_RES_M
-    assert grid["pixel_area_ha"] == pytest.approx(0.04)
-    assert grid["minx"] % TARGET_RES_M == 0
-    assert grid["miny"] % TARGET_RES_M == 0
-    assert grid["maxx"] % TARGET_RES_M == 0
-    assert grid["maxy"] % TARGET_RES_M == 0
-    assert grid["width"] * grid["height"] == grid["total_pixels"]
-    assert grid["transform"].a == pytest.approx(TARGET_RES_M)
-    assert grid["transform"].e == pytest.approx(-TARGET_RES_M)
+    assert g1["crs"] == TARGET_CRS
+    assert g1["res"] == TARGET_RES_M
+    assert g1["pixel_area_ha"] == pytest.approx(0.04)
+    assert g1["minx"] % TARGET_RES_M == 0
+    assert g1["miny"] % TARGET_RES_M == 0
+    assert g1["maxx"] % TARGET_RES_M == 0
+    assert g1["maxy"] % TARGET_RES_M == 0
+    assert g1["width"] * g1["height"] == g1["total_pixels"]
+    assert g1["transform"].a == pytest.approx(TARGET_RES_M)
+    assert g1["transform"].e == pytest.approx(-TARGET_RES_M)
+
+    # Adjacent tiles snap onto the exact same global 20 m UTM lattice
+    assert (g2["minx"] - g1["minx"]) % TARGET_RES_M == 0
+    assert (g2["maxy"] - g1["maxy"]) % TARGET_RES_M == 0
+
+    with pytest.raises(ValueError, match="positive"):
+        t1.get_utm_grid(res=0.0)
+    with pytest.raises(ValueError, match="positive"):
+        t1.get_utm_grid(res=-20.0)
 
 
 def test_generate_national_grid_unfiltered_stays_within_bbox(tmp_path: Path) -> None:
@@ -104,34 +129,96 @@ def test_generate_national_grid_filtered_by_label_raster(tmp_path: Path, nodata_
     assert tiles[1].boro_pixels == 5
 
 
-def test_own_cell_mask_prevents_double_counting_between_neighbors() -> None:
-    # Use coarse 500 m resolution for fast exact overlap checking between east-west neighbors
-    t_left = get_tile_by_id("89.4_24.2")
-    t_right = get_tile_by_id("89.6_24.2")
-    g_left = t_left.get_utm_grid(res=500.0)
-    g_right = t_right.get_utm_grid(res=500.0)
+def test_own_cell_mask_exact_four_tile_partition() -> None:
+    """Four tiles meeting at (89.6, 24.4) partition the interior lattice with zero overlaps and zero holes."""
+    tids = ["89.4_24.2", "89.6_24.2", "89.4_24.4", "89.6_24.4"]
+    res = 500.0
+    owned_sets: list[set[tuple[int, int]]] = []
 
-    mask_left = own_cell_mask(t_left.tile_id, g_left["transform"], (g_left["height"], g_left["width"]))
-    mask_right = own_cell_mask(t_right.tile_id, g_right["transform"], (g_right["height"], g_right["width"]))
-
-    # Both tiles share UTM coordinates in their rotated overlap strip; collect owned (x, y) centres
-    def owned_coords(grid: dict, mask: np.ndarray) -> set[tuple[int, int]]:
+    for tid in tids:
+        grid = get_tile_by_id(tid).get_utm_grid(res=res)
+        mask = own_cell_mask(tid, grid["transform"], (grid["height"], grid["width"]))
         rows, cols = np.where(mask)
         tr = grid["transform"]
         xs = np.round(tr.c + (cols + 0.5) * tr.a).astype(int)
         ys = np.round(tr.f + (rows + 0.5) * tr.e).astype(int)
-        return set(zip(xs.tolist(), ys.tolist(), strict=True))
+        coords = set(zip(xs.tolist(), ys.tolist(), strict=True))
+        assert len(coords) > 0
+        owned_sets.append(coords)
 
-    coords_left = owned_coords(g_left, mask_left)
-    coords_right = owned_coords(g_right, mask_right)
-    assert len(coords_left) > 0
-    assert len(coords_right) > 0
-    # Zero overlapping pixel centres claimed by both tiles
-    assert coords_left.isdisjoint(coords_right)
+    # Pairwise disjoint: zero double-counted pixel centres across all 4 tiles
+    for i in range(4):
+        for j in range(i + 1, 4):
+            assert owned_sets[i].isdisjoint(owned_sets[j])
 
-    # Every owned coordinate in left tile indeed maps back into [89.4, 89.6) x [24.2, 24.4)
+    # Union covers every global 500 m lattice pixel whose WGS84 centre falls inside [89.4, 89.8) x [24.2, 24.6)
+    union = set().union(*owned_sets)
     to_wgs = Transformer.from_crs(TARGET_CRS, "EPSG:4326", always_xy=True)
-    xs_l, ys_l = zip(*coords_left, strict=True)
-    lons, lats = to_wgs.transform(xs_l, ys_l)
-    assert np.all((np.asarray(lons) >= 89.4) & (np.asarray(lons) < 89.6))
-    assert np.all((np.asarray(lats) >= 24.2) & (np.asarray(lats) < 24.4))
+    xs_u, ys_u = zip(*union, strict=True)
+    lons, lats = to_wgs.transform(xs_u, ys_u)
+    assert np.all((np.asarray(lons) >= 89.4) & (np.asarray(lons) < 89.8))
+    assert np.all((np.asarray(lats) >= 24.2) & (np.asarray(lats) < 24.6))
+
+    # Build a single combined grid spanning all 4 cells and verify zero interior holes
+    minx = min(x for x, _ in union) - int(res // 2)
+    maxx = max(x for x, _ in union) + int(res // 2)
+    miny = min(y for _, y in union) - int(res // 2)
+    maxy = max(y for _, y in union) + int(res // 2)
+    xs_all = np.arange(minx + res / 2, maxx, res)
+    ys_all = np.arange(miny + res / 2, maxy, res)
+    xx, yy = np.meshgrid(xs_all, ys_all)
+    glon, glat = to_wgs.transform(xx, yy)
+    in_quad = (glon >= 89.4) & (glon < 89.8) & (glat >= 24.2) & (glat < 24.6)
+    expected = set(
+        zip(
+            np.round(xx[in_quad]).astype(int).tolist(),
+            np.round(yy[in_quad]).astype(int).tolist(),
+            strict=True,
+        )
+    )
+    assert union == expected
+
+
+def test_own_cell_mask_handles_rotated_affine_and_invalid_shape() -> None:
+    # Verify non-zero rotation terms (b, d) are respected rather than ignored
+    t = get_tile_by_id("90.0_24.0")
+    g = t.get_utm_grid(res=1000.0)
+    cx = (g["minx"] + g["maxx"]) / 2.0
+    cy = (g["miny"] + g["maxy"]) / 2.0
+    rot = Affine.translation(cx, cy) @ Affine.rotation(15.0) @ Affine.scale(1000.0, -1000.0)
+    mask = own_cell_mask("90.0_24.0", rot, (4, 4))
+    assert mask.shape == (4, 4)
+    assert mask.any()
+
+    with pytest.raises(ValueError, match="positive integers"):
+        own_cell_mask("90.0_24.0", g["transform"], (0, 5))
+
+
+def test_utm_areal_scale_range_and_geodesic_accuracy_across_all_413_tiles() -> None:
+    """Verify the true EPSG:32646 areal scale range (0.9992-1.0053) and geodesic area correction."""
+    split = json.loads((REPO_ROOT / "results" / "split.json").read_text())
+    all_tiles = split["train"] + split["val"] + split["test"]
+    assert len(all_tiles) == 413
+
+    utm = Proj(TARGET_CRS)
+    geod = Geod(ellps="WGS84")
+    to_utm = Transformer.from_crs("EPSG:4326", TARGET_CRS, always_xy=True).transform
+
+    scales = []
+    for tid in all_tiles:
+        lon0, lat0, lon1, lat1 = parse_tile_id(tid)
+        scales.append((utm.get_factors((lon0 + lon1) / 2, (lat0 + lat1) / 2).areal_scale, tid))
+
+    min_s, min_tid = min(scales)
+    max_s, max_tid = max(scales)
+    assert min_s == pytest.approx(0.999224, abs=1e-5)
+    assert max_s == pytest.approx(1.005307, abs=1e-5)
+    assert sum(1 for s, _ in scales if s < 1.0) == 117
+
+    # Scale-corrected UTM area matches WGS84 ellipsoid geodesic area to < 0.01% at both extremes
+    for s, tid in ((min_s, min_tid), (max_s, max_tid)):
+        lon0, lat0, lon1, lat1 = parse_tile_id(tid)
+        poly_wgs = Polygon([(lon0, lat0), (lon1, lat0), (lon1, lat1), (lon0, lat1)])
+        geod_ha = abs(geod.geometry_area_perimeter(poly_wgs)[0]) / 10000.0
+        utm_ha = shp_transform(to_utm, poly_wgs).area / 10000.0
+        assert (utm_ha / s) == pytest.approx(geod_ha, rel=1e-4)

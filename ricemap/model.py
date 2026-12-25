@@ -5,12 +5,13 @@ Implements:
 2. TemporalRiceTransformer (lightweight temporal transformer encoder)
 3. BaselineLogisticRegression (linear classification baseline on 60 temporal features)
 4. Tile-based spatial partitioning (80/10/10 or custom tile splits)
-5. Float64 normalization accumulation (per PILOT_REPORT gate note)
+5. Numerically stable float64 normalization accumulation (Chan's parallel Welford algorithm)
 """
 
 from __future__ import annotations
 
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -18,7 +19,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from sklearn.metrics import f1_score, jaccard_score, precision_score, recall_score
 from torch import nn
 
 SEASONS = ["Aus", "Aman", "Boro"]
@@ -68,7 +68,7 @@ class PositionalEncoding(nn.Module):
         position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
         div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
         pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term[: d_model // 2])
         self.register_buffer("pe", pe.unsqueeze(0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -137,20 +137,31 @@ def compute_metrics(
     y_pred: np.ndarray,
     season_names: list[str] = SEASONS,
 ) -> dict[str, dict[str, float]]:
-    """Compute Precision, Recall, F1, and IoU (Jaccard) per season."""
+    """Compute Precision, Recall, F1, IoU (Jaccard), and MCC per season."""
+    if len(y_true) == 0:
+        raise ValueError("y_true must contain at least one observation")
+    if y_true.shape != y_pred.shape:
+        raise ValueError(f"y_true shape {y_true.shape} does not match y_pred shape {y_pred.shape}")
     metrics = {}
     for i, name in enumerate(season_names):
-        yt = y_true[:, i]
-        yp = y_pred[:, i]
-        prec = float(precision_score(yt, yp, zero_division=0))
-        rec = float(recall_score(yt, yp, zero_division=0))
-        f1 = float(f1_score(yt, yp, zero_division=0))
-        iou = float(jaccard_score(yt, yp, zero_division=0))
+        yt = y_true[:, i].astype(bool)
+        yp = y_pred[:, i].astype(bool)
+        tp = int((yt & yp).sum())
+        fp = int((~yt & yp).sum())
+        fn = int((yt & ~yp).sum())
+        tn = int((~yt & ~yp).sum())
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2.0 * tp) / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0.0
+        iou = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else 0.0
+        mcc_denom = math.sqrt(float((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)))
+        mcc = ((tp * tn) - (fp * fn)) / mcc_denom if mcc_denom > 0.0 else 0.0
         metrics[name] = {
             "precision": round(prec, 4),
             "recall": round(rec, 4),
             "f1": round(f1, 4),
             "iou": round(iou, 4),
+            "mcc": round(mcc, 4),
             "positive_rate_labels": round(float(yt.mean()), 4),
             "positive_rate_predicted": round(float(yp.mean()), 4),
         }
@@ -164,9 +175,11 @@ def spatial_tile_split(
     test_ratio: float = 0.1,
     seed: int = 42,
 ) -> dict[str, list[str]]:
-    """Partition tiles into train, validation, and test sets by tile (never by pixel)."""
+    """Partition unique tiles into train, validation, and test sets by tile (never by pixel)."""
     if min(train_ratio, val_ratio, test_ratio) < 0 or abs((train_ratio + val_ratio + test_ratio) - 1.0) >= 1e-5:
         raise ValueError("train_ratio, val_ratio, and test_ratio must be non-negative and sum to 1.0")
+    if len(tile_ids) != len(set(tile_ids)):
+        raise ValueError("tile_ids must not contain duplicates (duplicate tiles leak across splits)")
     rng = random.Random(seed)
     shuffled = sorted(tile_ids)
     rng.shuffle(shuffled)
@@ -179,8 +192,8 @@ def spatial_tile_split(
     val_tiles = shuffled[n_train : n_train + n_val]
     test_tiles = shuffled[n_train + n_val :]
 
-    # Handle boundary case with 2 tiles
-    if n_total == 2:
+    # Handle boundary case with 2 tiles when a test split was requested
+    if n_total == 2 and test_ratio > 0 and len(test_tiles) == 0:
         return {"train": [shuffled[0]], "val": [], "test": [shuffled[1]]}
 
     return {
@@ -193,27 +206,43 @@ def spatial_tile_split(
 def compute_normalization_stats(
     train_arrays: list[np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Accumulate mean and std across train tiles strictly in float64.
+    """Accumulate channel mean and population std across train tiles in float64.
 
-    Addresses the pilot Gate note: accumulation over >100M values must be in float64.
+    Uses Chan's parallel Welford algorithm so variance accumulation remains numerically
+    stable (zero catastrophic cancellation) over >100M values and large constant offsets.
     """
     total_elements = 0
-    sum_vals = np.zeros((1, 1, 2), dtype=np.float64)
-    sum_sq_vals = np.zeros((1, 1, 2), dtype=np.float64)
+    mean_f64 = np.zeros((1, 1, 2), dtype=np.float64)
+    m2_f64 = np.zeros((1, 1, 2), dtype=np.float64)
 
     for arr in train_arrays:
-        # arr shape: [pixels, 30, 2]
+        if arr.ndim != 3 or arr.shape[2] != 2:
+            raise ValueError(f"Expected array shape [pixels, time, 2], got {arr.shape}")
+        n_batch = int(arr.shape[0] * arr.shape[1])
+        if n_batch == 0:
+            continue
         arr_f64 = arr.astype(np.float64)
-        n = arr_f64.shape[0] * arr_f64.shape[1]
-        sum_vals += arr_f64.sum(axis=(0, 1), keepdims=True)
-        sum_sq_vals += (arr_f64**2).sum(axis=(0, 1), keepdims=True)
-        total_elements += n
+        if not np.isfinite(arr_f64).all():
+            raise ValueError("train_arrays contains non-finite values")
+
+        batch_mean = arr_f64.mean(axis=(0, 1), keepdims=True)
+        batch_m2 = ((arr_f64 - batch_mean) ** 2).sum(axis=(0, 1), keepdims=True)
+
+        if total_elements == 0:
+            mean_f64 = batch_mean
+            m2_f64 = batch_m2
+            total_elements = n_batch
+        else:
+            delta = batch_mean - mean_f64
+            new_total = total_elements + n_batch
+            mean_f64 = mean_f64 + delta * (n_batch / new_total)
+            m2_f64 = m2_f64 + batch_m2 + (delta**2) * (total_elements * n_batch / new_total)
+            total_elements = new_total
 
     if total_elements == 0:
         raise ValueError("train_arrays must contain at least one observation")
 
-    mean_f64 = sum_vals / total_elements
-    var_f64 = (sum_sq_vals / total_elements) - (mean_f64**2)
+    var_f64 = m2_f64 / total_elements
     std_f64 = np.sqrt(np.maximum(var_f64, 1e-12)) + 1e-6
 
     return mean_f64.astype(np.float32), std_f64.astype(np.float32)
@@ -230,11 +259,27 @@ def train_model(
     lr: float = 0.005,
     samples_per_epoch: int | None = 200000,
     device: torch.device | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Train a multi-season binary classification model."""
+    if len(train_data) == 0:
+        raise ValueError("train_data must be non-empty")
+    if len(train_data) != len(train_labels):
+        raise ValueError(f"train_data ({len(train_data)}) and train_labels ({len(train_labels)}) length mismatch")
+    if epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {epochs!r}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
+
     if device is None:
         device = get_auto_device()
     print(f"Training on device: {device}")
+
+    generator = None
+    if seed is not None:
+        torch.manual_seed(seed)
+        generator = torch.Generator()
+        generator.manual_seed(seed)
 
     model = model.to(device)
     criterion = nn.BCEWithLogitsLoss()
@@ -255,10 +300,10 @@ def train_model(
         epoch_loss = 0.0
 
         if samples_per_epoch and samples_per_epoch < n_train:
-            perm = torch.randperm(n_train)[:samples_per_epoch]
+            perm = torch.randperm(n_train, generator=generator)[:samples_per_epoch]
             n_sub = samples_per_epoch
         else:
-            perm = torch.randperm(n_train)
+            perm = torch.randperm(n_train, generator=generator)
             n_sub = n_train
 
         for i in range(0, n_sub, batch_size):
@@ -279,9 +324,9 @@ def train_model(
 
     train_time = time.time() - t0
 
-    # Evaluate on validation data if provided
+    # Evaluate on validation data if provided and non-empty
     val_metrics = None
-    if val_data is not None and val_labels is not None:
+    if val_data is not None and val_labels is not None and len(val_data) > 0:
         model.eval()
         n_val = val_data.shape[0]
         val_f32 = val_data.astype(np.float32, copy=False)
@@ -322,7 +367,13 @@ def save_checkpoint(
         "ch_stds": ch_stds,
         "extra_meta": extra_meta or {},
     }
-    torch.save(payload, out_p)
+    tmp_p = out_p.parent / f".{out_p.name}.{os.getpid()}.tmp"
+    try:
+        torch.save(payload, tmp_p)
+        os.replace(tmp_p, out_p)
+    finally:
+        if tmp_p.exists():
+            tmp_p.unlink()
     print(f"Saved model checkpoint to {out_p}")
     return out_p
 
@@ -333,6 +384,7 @@ def load_checkpoint(
 ) -> tuple[nn.Module, np.ndarray, np.ndarray, dict[str, Any]]:
     if device is None:
         device = get_auto_device()
+    # weights_only=False retained for numpy normalization arrays stored in published v0.1.0 checkpoints
     payload = torch.load(ckpt_path, map_location=device, weights_only=False)
     model_type = payload.get("model_type", "cnn")
     if model_type == "cnn":

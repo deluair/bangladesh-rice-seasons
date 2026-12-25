@@ -29,22 +29,26 @@ def test_linear_power_to_db_conversion_and_clamping() -> None:
     assert np.isnan(db[5])
     assert np.isnan(db[6])
 
+    with pytest.raises(ValueError, match="positive"):
+        linear_power_to_db(raw, min_power=0.0)
 
-def test_assign_items_to_bins_partitions_360_days() -> None:
+
+def test_assign_items_to_bins_partitions_360_days_and_handles_naive_datetimes() -> None:
     items = [
         SimpleNamespace(id="jan01", datetime=datetime(2022, 1, 1, 6, 0, tzinfo=timezone.utc)),
-        SimpleNamespace(id="jan12", datetime=datetime(2022, 1, 12, 23, 59, tzinfo=timezone.utc)),
+        SimpleNamespace(id="jan12_naive", datetime=datetime(2022, 1, 12, 23, 59)),
         SimpleNamespace(id="jan13", datetime=datetime(2022, 1, 13, 0, 0, tzinfo=timezone.utc)),
         SimpleNamespace(id="dec26", datetime=datetime(2022, 12, 26, 12, 0, tzinfo=timezone.utc)),
         SimpleNamespace(id="dec30", datetime=datetime(2022, 12, 30, 12, 0, tzinfo=timezone.utc)),
+        SimpleNamespace(id="missing_dt", datetime=None),
     ]
     binned = assign_items_to_bins(items, 2022)
 
     assert len(binned) == NUM_BINS
-    assert [it.id for it in binned[0]] == ["jan01", "jan12"]
+    assert [it.id for it in binned[0]] == ["jan01", "jan12_naive"]
     assert [it.id for it in binned[1]] == ["jan13"]
     assert [it.id for it in binned[29]] == ["dec26"]
-    # Day 363 (Dec 30) lies outside the 30 x 12 = 360-day grid
+    # Day 363 (Dec 30) lies outside the 30 x 12 = 360-day grid; None datetime skipped
     total_binned = sum(len(v) for v in binned.values())
     assert total_binned == 4
 
@@ -64,10 +68,13 @@ def test_compute_bin_median_has_no_runtime_warning_on_all_nan() -> None:
     assert med[1, 0] == pytest.approx(2.0)
     assert med[1, 1] == pytest.approx(5.0)
 
+    with pytest.raises(ValueError, match="at least one"):
+        compute_bin_median([])
 
-def test_interpolate_temporal_gaps_fills_interior_edge_and_all_nan() -> None:
-    # 3 pixels, 5 time steps, 2 channels
-    data = np.zeros((3, 5, 2), dtype=np.float32)
+
+def test_interpolate_temporal_gaps_fills_interior_edge_inf_and_all_nan() -> None:
+    # 4 pixels, 5 time steps, 2 channels
+    data = np.zeros((4, 5, 2), dtype=np.float32)
     # Pixel 0: interior gap at index 2 (between -10 and -14 -> -12) and edge gap at index 0
     data[0, :, 0] = [np.nan, -10.0, np.nan, -14.0, -16.0]
     data[0, :, 1] = [-20.0, -18.0, -16.0, -14.0, -12.0]
@@ -77,13 +84,91 @@ def test_interpolate_temporal_gaps_fills_interior_edge_and_all_nan() -> None:
     # Pixel 2: no gaps
     data[2, :, 0] = -8.0
     data[2, :, 1] = -17.0
+    # Pixel 3: +inf / -inf only (no NaN) must still be interpolated rather than left non-finite
+    data[3, :, 0] = [-10.0, np.inf, -14.0, -np.inf, -18.0]
+    data[3, :, 1] = [np.inf, np.nan, -12.0, -np.inf, np.nan]
 
     filled = interpolate_temporal_gaps(data, fallback_db=-20.0)
-    assert not np.isnan(filled).any()
+    assert np.isfinite(filled).all()
     assert filled[0, 0, 0] == pytest.approx(-10.0)
     assert filled[0, 2, 0] == pytest.approx(-12.0)
     assert np.allclose(filled[1, :, 0], -20.0)
     assert np.allclose(filled[2, :, 0], -8.0)
+    assert filled[3, :, 0] == pytest.approx([-10.0, -12.0, -14.0, -16.0, -18.0])
+    assert np.allclose(filled[3, :, 1], -12.0)
+
+
+def test_interpolate_temporal_gaps_matches_reference_np_interp_on_random_masks() -> None:
+    """Vectorized interpolator matches per-row np.interp to float32 precision across random gap masks."""
+    rng = np.random.default_rng(123)
+    data = rng.uniform(-25.0, -3.0, size=(200, 30, 2)).astype(np.float32)
+    mask = rng.random(data.shape) < 0.35
+    data[mask] = np.nan
+    # Force special edge cases: all-missing, single valid, leading-only, trailing-only
+    data[0, :, 0] = np.nan
+    data[1, :, 0] = np.nan
+    data[1, 17, 0] = -11.25
+    data[2, :10, 1] = np.nan
+    data[3, 20:, 1] = np.nan
+
+    actual = interpolate_temporal_gaps(data, fallback_db=-20.0)
+    expected = data.copy()
+    t = np.arange(30)
+    for c in range(2):
+        for r in range(data.shape[0]):
+            row = expected[r, :, c]
+            v = np.isfinite(row)
+            expected[r, :, c] = -20.0 if not v.any() else np.interp(t, t[v], row[v])
+
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_fetch_s1_band_20m_happy_path_linear_average_clamp_and_reproject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise full happy path: window read, linear average overview, clamp -> dB, reproject to UTM."""
+    tile = get_tile_by_id("89.4_24.2")
+    grid = tile.get_utm_grid(res=1000.0)
+
+    # Write a synthetic WGS84 S1 linear-power GeoTIFF spanning the tile bbox with uniform 0.1 power (-10 dB)
+    # on western half and 1e-8 (clamped to 1e-5 => -50 dB) on eastern half.
+    tif_path = tmp_path / "s1_scene_vv.tif"
+    arr = np.full((64, 64), 0.1, dtype=np.float32)
+    arr[:, 32:] = 1e-8
+    tr = from_bounds(89.35, 24.15, 89.65, 24.45, 64, 64)
+    with rasterio.open(
+        tif_path, "w", driver="GTiff", height=64, width=64, count=1, dtype="float32", crs="EPSG:4326", transform=tr
+    ) as dst:
+        dst.write(arr, 1)
+
+    fake_item = SimpleNamespace(id="S1_HAPPY", assets={"vv": SimpleNamespace(href=str(tif_path))})
+    monkeypatch.setattr("ricemap.s1.pc.sign", lambda it: it)
+
+    out = fetch_s1_band_20m(
+        fake_item,
+        "vv",
+        grid["crs"],
+        grid["transform"],
+        grid["width"],
+        grid["height"],
+        tile.bbox,
+        max_retries=1,
+    )
+    assert out is not None
+    assert out.shape == (grid["height"], grid["width"])
+    assert out.dtype == np.float32
+    # Deep west interior should be ~-10 dB; deep east interior should be clamped at ~-50 dB
+    west_interior = out[grid["height"] // 4 : 3 * grid["height"] // 4, 2 : grid["width"] // 4]
+    east_interior = out[grid["height"] // 4 : 3 * grid["height"] // 4, 3 * grid["width"] // 4 : -2]
+    assert np.nanmedian(west_interior) == pytest.approx(-10.0, abs=0.5)
+    assert np.nanmedian(east_interior) == pytest.approx(-50.0, abs=0.5)
+    # Missing band returns None cleanly
+    assert (
+        fetch_s1_band_20m(
+            fake_item, "vh", grid["crs"], grid["transform"], grid["width"], grid["height"], tile.bbox
+        )
+        is None
+    )
 
 
 def test_fetch_s1_band_20m_disjoint_window_returns_none_without_retry(

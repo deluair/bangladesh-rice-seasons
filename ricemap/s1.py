@@ -8,7 +8,9 @@ and reprojects to EPSG:32646 target grid.
 
 from __future__ import annotations
 
+import math
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
@@ -22,6 +24,21 @@ from rasterio.windows import from_bounds as win_from_bounds
 
 STAC_API_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 COLLECTION_ID = "sentinel-1-rtc"
+
+
+def _item_utc_datetime(item: Any) -> datetime | None:
+    """Extract a timezone-aware UTC datetime from a STAC item, if available."""
+    dt = getattr(item, "datetime", None)
+    if dt is None:
+        props = getattr(item, "properties", None) or {}
+        raw = props.get("start_datetime") or props.get("datetime")
+        if isinstance(raw, str):
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def query_s1_scenes(
@@ -41,14 +58,16 @@ def query_s1_scenes(
         bbox=bbox,
         datetime=datetime_range,
     )
-    items = list(search.items())
-    # Sort chronologically
-    items.sort(key=lambda it: it.datetime)
+    items = [it for it in search.items() if _item_utc_datetime(it) is not None]
+    # Sort chronologically in UTC
+    items.sort(key=lambda it: _item_utc_datetime(it))
     return items
 
 
 def linear_power_to_db(raw_linear: np.ndarray, min_power: float = 1e-5) -> np.ndarray:
     """Convert linear backscatter power to decibels, clamping positives to min_power (-50 dB)."""
+    if not math.isfinite(min_power) or min_power <= 0:
+        raise ValueError(f"min_power must be finite and positive, got {min_power!r}")
     valid_src = np.isfinite(raw_linear) & (raw_linear > 0)
     db_data = np.full(raw_linear.shape, np.nan, dtype=np.float32)
     clamped = np.maximum(raw_linear[valid_src], min_power)
@@ -74,6 +93,8 @@ def fetch_s1_band_20m(
     - Converts to dB scale: 10 * log10(power).
     - Reprojects to target grid in dst_crs at 20 m using bilinear resampling.
     """
+    if max_retries < 1:
+        raise ValueError(f"max_retries must be >= 1, got {max_retries!r}")
     if band not in item.assets:
         return None
 
@@ -113,9 +134,9 @@ def fetch_s1_band_20m(
                 # Filter valid non-negative values and convert to dB
                 db_data = linear_power_to_db(raw_linear)
 
-                # Window affine transform scaled for overview
+                # Window affine transform scaled for overview (use @ matmul per affine>=3)
                 win_trans = rasterio.windows.transform(src_win_clipped, src.transform)
-                scaled_trans = win_trans * win_trans.scale(
+                scaled_trans = win_trans @ Affine.scale(
                     src_win_clipped.width / out_w,
                     src_win_clipped.height / out_h,
                 )

@@ -1,24 +1,27 @@
 """BBS Ground-Truth Validation Module for District-Level Rice Area.
 
-Joins predicted district rice areas with BBS Yearbook of Agricultural Statistics 2023 data.
+Joins predicted district rice areas with BBS Yearbook of Agricultural Statistics data.
 Uses the printed season Total tables.
 Handles the explicit district name reconciliation between geoBoundaries and BBS,
-and implements the exact seasonal crop calendar year mapping:
-  - Calendar 2022:
-      Aus -> BBS 2022-23
-      Aman -> BBS 2022-23
-      Boro -> BBS 2021-22 (Jan-May 2022 crop)
-  - Calendar 2023:
-      Boro -> BBS 2022-23 (Jan-May 2023 crop)
-      Aus & Aman -> Not in 2022-23 BBS yearbook (2023-24 crop)
-  - Note: 2021 is not in the run, so only Boro 2021-22 (2022 crop) and all 2022-23 seasons can be validated.
+implements the Bangladesh July-June fiscal crop calendar mapping for any calendar year,
+and computes district-level econometric and remote-sensing validation diagnostics.
+
+Bangladesh crop-calendar mapping (July-June BBS fiscal year):
+  - Boro (Jan-May harvest in calendar year Y) -> BBS fiscal year (Y-1)-Y
+  - Aus  (Jul-Aug harvest in calendar year Y) -> BBS fiscal year Y-(Y+1)
+  - Aman (Nov-Dec harvest in calendar year Y) -> BBS fiscal year Y-(Y+1)
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+from scipy import stats
+
+SEASONS = ("Aus", "Aman", "Boro")
 
 # Explicit 1-to-1 name mapping between geoBoundaries ADM2 and BBS 64 districts
 GEOBOUNDARIES_TO_BBS_DISTRICTS: dict[str, str] = {
@@ -37,23 +40,43 @@ GEOBOUNDARIES_TO_BBS_DISTRICTS: dict[str, str] = {
     "Panchagarh": "Panchagar",
 }
 
+_BENGALI_DIGIT_TRANS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+
+def calendar_to_bbs_crop_year(calendar_year: int, season: str) -> str:
+    """Map calendar year and rice season to Bangladesh's July-June BBS fiscal crop year.
+
+    Boro is harvested in Apr-May of calendar year Y -> fiscal year (Y-1)-Y.
+    Aus (Jul-Aug) and Aman (Nov-Dec) of calendar year Y -> fiscal year Y-(Y+1).
+    """
+    if season not in SEASONS:
+        raise ValueError(f"Unknown season {season!r}; expected one of {SEASONS}")
+    if season == "Boro":
+        return f"{calendar_year - 1}-{str(calendar_year)[-2:]}"
+    return f"{calendar_year}-{str(calendar_year + 1)[-2:]}"
+
 
 def build_district_name_map(
     geoboundaries_districts: list[str],
     bbs_districts: list[str],
     out_csv: str | Path | None = None,
 ) -> pd.DataFrame:
-    """Build explicit district name mapping table between geoBoundaries and BBS."""
+    """Build explicit district name mapping table between geoBoundaries and BBS.
+
+    Checks exact match first so standardized spellings in future BBS releases match
+    directly, then falls back to GEOBOUNDARIES_TO_BBS_DISTRICTS if the alias target
+    exists in bbs_districts.
+    """
     rows = []
     bbs_set = set(bbs_districts)
 
     for g_name in sorted(geoboundaries_districts):
-        if g_name in GEOBOUNDARIES_TO_BBS_DISTRICTS:
-            b_name = GEOBOUNDARIES_TO_BBS_DISTRICTS[g_name]
-            status = "RENAMED_MATCH"
-        elif g_name in bbs_set:
+        if g_name in bbs_set:
             b_name = g_name
             status = "EXACT_MATCH"
+        elif g_name in GEOBOUNDARIES_TO_BBS_DISTRICTS and GEOBOUNDARIES_TO_BBS_DISTRICTS[g_name] in bbs_set:
+            b_name = GEOBOUNDARIES_TO_BBS_DISTRICTS[g_name]
+            status = "RENAMED_MATCH"
         else:
             b_name = ""
             status = "UNMATCHED"
@@ -82,8 +105,14 @@ def load_bbs_season_totals(bbs_csv_path: str | Path) -> pd.DataFrame:
     in a component row (Barguna HYV Aman 2021-22 reads 19 acres) does not propagate.
     """
     df = pd.read_csv(bbs_csv_path)
-    df = df[df["district"].str.strip().str.upper() != "BANGLADESH"]
-    totals = df[df["table_title"].str.contains("total", case=False, na=False)]
+    df["district"] = df["district"].astype(str).str.strip()
+    df["season"] = df["season"].astype(str).str.strip()
+    df["year"] = df["year"].astype(str).str.strip()
+    df = df[df["district"].str.upper() != "BANGLADESH"]
+    totals = df[df["table_title"].str.contains("total", case=False, na=False)].copy()
+    if totals["area_ha"].dtype == object or str(totals["area_ha"].dtype) == "str":
+        totals["area_ha"] = totals["area_ha"].astype(str).str.translate(_BENGALI_DIGIT_TRANS)
+    totals["area_ha"] = pd.to_numeric(totals["area_ha"], errors="raise")
     if totals.duplicated(["season", "year", "district"]).any():
         raise ValueError("Expected one printed total row per (season, year, district)")
     return totals[["season", "year", "district", "area_ha"]].reset_index(drop=True)
@@ -98,11 +127,8 @@ def validate_district_predictions(
 ) -> pd.DataFrame:
     """Join predicted district areas with BBS ground truth data.
 
-    Applies the BBS crop calendar mapping:
-      - Aus and Aman '2022-23' = calendar 2022 crop
-      - Boro '2022-23' = the Jan-May 2023 crop
-      - '2021-22' likewise (Aus/Aman 2021, Boro 2022)
-    Note that 2021 is not in the run, so only Boro 2021-22 (2022 crop) and all 2022-23 seasons can be validated.
+    Applies the Bangladesh July-June BBS crop calendar dynamically against all
+    (season, bbs_year) combinations available in bbs_csv_path.
     """
     df_pred = pd.read_csv(pred_district_csv)
     df_bbs = load_bbs_season_totals(bbs_csv_path)
@@ -113,50 +139,41 @@ def validate_district_predictions(
     df_name_map = build_district_name_map(pred_districts, bbs_districts, out_csv=name_map_csv)
 
     name_dict = dict(zip(df_name_map["geoboundaries_district"], df_name_map["bbs_district"], strict=False))
+    available_pairs = set(zip(df_bbs["season"], df_bbs["year"], strict=True))
+    available_years = sorted(df_bbs["year"].unique())
+    bbs_lookup = {
+        (row.district, row.season, row.year): float(row.area_ha) for row in df_bbs.itertuples(index=False)
+    }
 
     results = []
 
-    # Filter to districts with predicted rice > 0
+    # Filter to districts with mapped pixels > 0
     active_pred = df_pred[df_pred["pixel_count_total"] > 0]
 
     for _, row in active_pred.iterrows():
         g_name = row["unit_name"]
         b_name = name_dict.get(g_name, g_name)
 
-        # Check each season
-        for season in ["Aus", "Aman", "Boro"]:
+        for season in SEASONS:
             col_name = f"{season.lower()}_area_ha"
             pred_ha = row.get(col_name, 0.0)
+            bbs_year = calendar_to_bbs_crop_year(calendar_year, season)
+            validatable = (season, bbs_year) in available_pairs
 
-            # Determine BBS year
-            if calendar_year == 2022:
-                bbs_year = "2021-22" if season == "Boro" else "2022-23"
-                validatable = True
+            # Preserve exact human-readable provenance notes for the published 2022/2023 yearbook runs
+            if calendar_year == 2022 and validatable:
                 note = "Validatable against BBS 2023 yearbook"
-            elif calendar_year == 2023:
-                if season == "Boro":
-                    bbs_year = "2022-23"
-                    validatable = True
-                    note = "Boro 2022-23 validatable (Jan-May 2023 harvest)"
-                else:
-                    bbs_year = "2023-24"
-                    validatable = False
-                    note = "Not in run/yearbook (Aus/Aman 2023-24 requires 2024 yearbook)"
+            elif calendar_year == 2023 and season == "Boro" and validatable:
+                note = "Boro 2022-23 validatable (Jan-May 2023 harvest)"
+            elif calendar_year == 2023 and season != "Boro" and not validatable:
+                note = "Not in run/yearbook (Aus/Aman 2023-24 requires 2024 yearbook)"
+            elif validatable:
+                note = f"Validatable against BBS {bbs_year}"
             else:
-                bbs_year = f"{calendar_year}-{str(calendar_year+1)[-2:]}"
-                validatable = False
-                note = f"Year {calendar_year} not in BBS 2023 yearbook (covers 2021-22 to 2022-23)"
+                span = f"{available_years[0]} to {available_years[-1]}" if available_years else "none"
+                note = f"Crop year {bbs_year} not in BBS table (available: {span})"
 
-            bbs_val = None
-            if validatable:
-                match = df_bbs[
-                    (df_bbs["district"] == b_name)
-                    & (df_bbs["season"] == season)
-                    & (df_bbs["year"] == bbs_year)
-                ]
-                if not match.empty:
-                    bbs_val = float(match["area_ha"].values[0])
-
+            bbs_val = bbs_lookup.get((b_name, season, bbs_year)) if validatable else None
             diff_ha = round(pred_ha - bbs_val, 2) if bbs_val is not None else None
             ratio = round(pred_ha / bbs_val, 4) if (bbs_val is not None and bbs_val > 0) else None
 
@@ -178,7 +195,114 @@ def validate_district_predictions(
     if out_csv:
         out_p = Path(out_csv)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        df_res.to_csv(out_p, index=False)
+        tmp_csv = out_p.parent / f".{out_p.name}.{os.getpid()}.tmp"
+        try:
+            df_res.to_csv(tmp_csv, index=False)
+            os.replace(tmp_csv, out_p)
+        finally:
+            if tmp_csv.exists():
+                tmp_csv.unlink()
         print(f"Saved validation comparison to {out_p}")
 
     return df_res
+
+
+def summarize_validation(df_val: pd.DataFrame) -> pd.DataFrame:
+    """Compute district-level econometric and remote-sensing validation diagnostics.
+
+    Groups validatable rows with finite BBS observations by (calendar_year, season, bbs_year)
+    and reports national totals, bias, Pearson r, Spearman rho, Nash-Sutcliffe R2
+    (1 - SSE/SST), Lin's Concordance Correlation Coefficient (CCC), OLS calibration
+    (Pred = intercept + slope * BBS), RMSE, MAE, WAPE (area-weighted absolute % error),
+    and median district absolute % error (MedAPE).
+    """
+    valid = df_val[df_val["validatable"].astype(bool) & df_val["bbs_area_ha"].notna()].copy()
+    if valid.empty:
+        return pd.DataFrame(
+            columns=[
+                "calendar_year",
+                "season",
+                "bbs_year",
+                "n_districts",
+                "mapped_total_ha",
+                "bbs_total_ha",
+                "total_diff_ha",
+                "map_to_bbs_ratio",
+                "pct_bias",
+                "pearson_r",
+                "spearman_rho",
+                "r2",
+                "lin_ccc",
+                "ols_slope",
+                "ols_intercept_ha",
+                "rmse_ha",
+                "mae_ha",
+                "wape_pct",
+                "median_ape_pct",
+            ]
+        )
+
+    rows = []
+    for (cal_yr, season, bbs_yr), grp in valid.groupby(["calendar_year", "season", "bbs_year"], sort=False):
+        p = grp["predicted_area_ha"].to_numpy(dtype=np.float64)
+        b = grp["bbs_area_ha"].to_numpy(dtype=np.float64)
+        n = len(p)
+
+        mapped_total = float(p.sum())
+        bbs_total = float(b.sum())
+        total_diff = mapped_total - bbs_total
+        ratio = mapped_total / bbs_total if bbs_total > 0 else np.nan
+        pct_bias = (total_diff / bbs_total) * 100.0 if bbs_total > 0 else np.nan
+
+        err = p - b
+        rmse = float(np.sqrt(np.mean(err**2)))
+        mae = float(np.mean(np.abs(err)))
+        wape = float(np.sum(np.abs(err)) / bbs_total * 100.0) if bbs_total > 0 else np.nan
+        pos_b = b > 0
+        med_ape = float(np.median(np.abs(err[pos_b]) / b[pos_b]) * 100.0) if np.any(pos_b) else np.nan
+
+        var_b = float(np.var(b, ddof=0))
+        var_p = float(np.var(p, ddof=0))
+        sst = float(np.sum((b - b.mean()) ** 2))
+        sse = float(np.sum(err**2))
+        r2 = 1.0 - sse / sst if sst > 0 else np.nan
+
+        if n >= 2 and var_b > 0 and var_p > 0:
+            reg = stats.linregress(b, p)
+            pearson_r = float(reg.rvalue)
+            ols_slope = float(reg.slope)
+            ols_intercept = float(reg.intercept)
+            spearman_rho = float(stats.spearmanr(b, p).statistic)
+            cov_bp = float(np.mean((b - b.mean()) * (p - p.mean())))
+            ccc_denom = var_b + var_p + float((b.mean() - p.mean()) ** 2)
+            lin_ccc = (2.0 * cov_bp) / ccc_denom if ccc_denom > 0 else np.nan
+        else:
+            pearson_r = np.nan
+            ols_slope = np.nan
+            ols_intercept = np.nan
+            spearman_rho = np.nan
+            lin_ccc = np.nan
+
+        rows.append({
+            "calendar_year": int(cal_yr),
+            "season": str(season),
+            "bbs_year": str(bbs_yr),
+            "n_districts": n,
+            "mapped_total_ha": round(mapped_total, 2),
+            "bbs_total_ha": round(bbs_total, 2),
+            "total_diff_ha": round(total_diff, 2),
+            "map_to_bbs_ratio": round(ratio, 4) if np.isfinite(ratio) else np.nan,
+            "pct_bias": round(pct_bias, 2) if np.isfinite(pct_bias) else np.nan,
+            "pearson_r": round(pearson_r, 4) if np.isfinite(pearson_r) else np.nan,
+            "spearman_rho": round(spearman_rho, 4) if np.isfinite(spearman_rho) else np.nan,
+            "r2": round(r2, 4) if np.isfinite(r2) else np.nan,
+            "lin_ccc": round(lin_ccc, 4) if np.isfinite(lin_ccc) else np.nan,
+            "ols_slope": round(ols_slope, 4) if np.isfinite(ols_slope) else np.nan,
+            "ols_intercept_ha": round(ols_intercept, 1) if np.isfinite(ols_intercept) else np.nan,
+            "rmse_ha": round(rmse, 1),
+            "mae_ha": round(mae, 1),
+            "wape_pct": round(wape, 2) if np.isfinite(wape) else np.nan,
+            "median_ape_pct": round(med_ape, 2) if np.isfinite(med_ape) else np.nan,
+        })
+
+    return pd.DataFrame(rows)

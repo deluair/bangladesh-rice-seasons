@@ -115,12 +115,14 @@ def evaluate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir: 
     thr = torch.tensor(extra.get("thresholds", [0.5, 0.5, 0.5]), dtype=torch.float32, device=dev)
     cm = {s: {"tp": 0, "fp": 0, "fn": 0, "tn": 0} for s in SEASONS}
     n_pix = 0
+    evaluated_tiles = 0
     for tid in tile_ids:
         try:
             x, y = tile_pixels(comp_dir, labels_dir, tid)
         except FileNotFoundError:
             log(f"eval: missing inputs for {tid}, skipped")
             continue
+        evaluated_tiles += 1
         n_pix += len(x)
         for i in range(0, len(x), 65536):
             xb = (x[i : i + 65536].astype(np.float32) - means) / stds
@@ -133,7 +135,7 @@ def evaluate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir: 
                 cm[s]["fp"] += int((p[:, k] & ~t[:, k]).sum())
                 cm[s]["fn"] += int((~p[:, k] & t[:, k]).sum())
                 cm[s]["tn"] += int((~p[:, k] & ~t[:, k]).sum())
-    res = {"pixels": n_pix, "tiles": len(tile_ids), "thresholds": [round(float(v), 4) for v in thr.cpu().tolist()]}
+    res = {"pixels": n_pix, "tiles": evaluated_tiles, "thresholds": [round(float(v), 4) for v in thr.cpu().tolist()]}
     for s, c in cm.items():
         tp, fp, fn = c["tp"], c["fp"], c["fn"]
         res[s] = {
@@ -155,9 +157,9 @@ def calibrate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir:
     model, means, stds, _extra = load_checkpoint(model_path)
     dev = next(model.parameters()).device
     grid = np.round(np.arange(0.05, 0.951, 0.05), 2)
-    tp = np.zeros((len(grid), 3))
-    fp = np.zeros((len(grid), 3))
-    fn = np.zeros((len(grid), 3))
+    tp = np.zeros((len(grid), 3), dtype=np.int64)
+    fp = np.zeros((len(grid), 3), dtype=np.int64)
+    fn = np.zeros((len(grid), 3), dtype=np.int64)
     for tid in tile_ids:
         try:
             x, y = tile_pixels(comp_dir, labels_dir, tid)
@@ -174,20 +176,40 @@ def calibrate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir:
                 tp[g] += (p & t).sum(0)
                 fp[g] += (p & ~t).sum(0)
                 fn[g] += (~p & t).sum(0)
-    if (tp[0] + fn[0]).min() == 0:
+
+    positives_per_season = tp[0] + fn[0]
+    if positives_per_season.max() == 0:
         log(f"calibrate: no validation positives for {model_path.name}, keeping 0.5")
         return [0.5, 0.5, 0.5]
+
     iou = tp / np.maximum(tp + fp + fn, 1)
-    best = [float(grid[int(np.argmax(iou[:, k]))]) for k in range(3)]
-    payload = torch.load(model_path, map_location="cpu", weights_only=False)
     idx_half = int(np.where(grid == 0.5)[0][0])
+    best: list[float] = []
+    val_iou_best: list[float] = []
+    for k in range(3):
+        if positives_per_season[k] == 0:
+            log(f"calibrate: no validation positives for {model_path.name} ({SEASONS[k]}), keeping 0.5")
+            best.append(0.5)
+            val_iou_best.append(round(float(iou[idx_half, k]), 4))
+        else:
+            best_idx = int(np.argmax(iou[:, k]))
+            best.append(float(grid[best_idx]))
+            val_iou_best.append(round(float(iou[best_idx, k]), 4))
+
+    payload = torch.load(model_path, map_location="cpu", weights_only=False)
     payload["extra_meta"] = {
         **payload.get("extra_meta", {}),
         "thresholds": best,
-        "val_iou_at_threshold": [round(float(iou[:, k].max()), 4) for k in range(3)],
+        "val_iou_at_threshold": val_iou_best,
         "val_iou_at_0.5": [round(float(iou[idx_half, k]), 4) for k in range(3)],
     }
-    torch.save(payload, model_path)
+    tmp_path = model_path.parent / f".{model_path.name}.{os.getpid()}.tmp"
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, model_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
     log(
         f"calibrated {model_path.name}: thresholds {best}, "
         f"val IoU {payload['extra_meta']['val_iou_at_threshold']} "
@@ -261,6 +283,8 @@ def main() -> None:
 
     cnn_p, lr_p = models / "cnn.pt", models / "logreg.pt"
     if "train" in stages and not (cnn_p.exists() and lr_p.exists()):
+        import torch
+
         from ricemap.model import (
             BaselineLogisticRegression,
             TemporalRiceCNN,
@@ -289,11 +313,15 @@ def main() -> None:
             "batch_size": a.batch_size,
             "samples_per_epoch": a.samples_per_epoch,
         }
+        torch.manual_seed(42)
         model_specs = [
             ("cnn", TemporalRiceCNN(), cnn_p),
             ("logistic_regression", BaselineLogisticRegression(), lr_p),
         ]
         for name, model, path in model_specs:
+            if path.exists():
+                log(f"{name}: checkpoint already exists at {path}, skipping")
+                continue
             r = train_model(
                 model,
                 xn,
@@ -301,6 +329,7 @@ def main() -> None:
                 epochs=a.epochs,
                 batch_size=a.batch_size,
                 samples_per_epoch=a.samples_per_epoch,
+                seed=42,
             )
             log(f"{name}: trained in {r['train_time_seconds']} s, final loss {r['history'][-1]['loss']:.4f}")
             save_checkpoint(model, means, stds, name, path, extra_meta={**meta, "history": r["history"]})

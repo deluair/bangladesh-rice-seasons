@@ -8,6 +8,7 @@ and maps each tile to the national standard projected coordinate system
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import numpy as np
 import rasterio
 from rasterio.transform import from_bounds
 from rasterio.warp import transform_bounds
+from rasterio.windows import Window
 from rasterio.windows import from_bounds as win_from_bounds
 
 GRID_RESOLUTION_DEG = 0.2
@@ -43,6 +45,8 @@ class Tile:
         self, target_crs: str = TARGET_CRS, res: float = TARGET_RES_M
     ) -> dict[str, Any]:
         """Compute snapped UTM grid bounds, shape, and affine transform."""
+        if not math.isfinite(res) or res <= 0:
+            raise ValueError(f"Resolution must be finite and positive, got {res!r}")
         tb = transform_bounds("EPSG:4326", target_crs, self.min_lon, self.min_lat, self.max_lon, self.max_lat)
         minx = float(np.floor(tb[0] / res) * res)
         miny = float(np.floor(tb[1] / res) * res)
@@ -61,13 +65,17 @@ class Tile:
             "height": height,
             "transform": transform,
             "res": res,
-            "pixel_area_ha": (res * res) / 10000.0,  # 400 m2 = 0.04 ha
+            "pixel_area_ha": (res * res) / 10000.0,  # 400 m2 = 0.04 ha at 20 m
             "total_pixels": width * height,
         }
 
 
 def make_tile_id(min_lon: float, min_lat: float) -> str:
-    return f"{min_lon:.1f}_{min_lat:.1f}"
+    if not (math.isfinite(min_lon) and math.isfinite(min_lat)):
+        raise ValueError(f"Tile coordinates must be finite, got ({min_lon!r}, {min_lat!r})")
+    lon = 0.0 if abs(min_lon) < 1e-9 else float(min_lon)
+    lat = 0.0 if abs(min_lat) < 1e-9 else float(min_lat)
+    return f"{lon:.1f}_{lat:.1f}"
 
 
 def parse_tile_id(tile_id: str) -> tuple[float, float, float, float]:
@@ -79,12 +87,28 @@ def parse_tile_id(tile_id: str) -> tuple[float, float, float, float]:
         min_lat = float(parts[1])
     except ValueError as exc:
         raise ValueError(f"Invalid tile_id {tile_id!r}; coordinates must be numeric") from exc
+    if not (math.isfinite(min_lon) and math.isfinite(min_lat)):
+        raise ValueError(f"Invalid tile_id {tile_id!r}; coordinates must be finite")
     return (
         round(min_lon, 4),
         round(min_lat, 4),
         round(min_lon + GRID_RESOLUTION_DEG, 4),
         round(min_lat + GRID_RESOLUTION_DEG, 4),
     )
+
+
+def extract_tile_id_from_filename(path: str | Path) -> str:
+    """Extract canonical '<min_lon>_<min_lat>' tile_id from a tile-prefixed artifact filename.
+
+    Supports both '<lon>_<lat>_...' and 'tile_<lon>_<lat>_...'.
+    """
+    name = Path(path).name.removeprefix("tile_")
+    parts = name.split("_")
+    if len(parts) < 2:
+        raise ValueError(f"Cannot extract tile_id from filename {Path(path).name!r}")
+    candidate = f"{parts[0]}_{parts[1]}"
+    min_lon, min_lat, _, _ = parse_tile_id(candidate)
+    return make_tile_id(min_lon, min_lat)
 
 
 def generate_national_grid(
@@ -104,16 +128,30 @@ def generate_national_grid(
 
     if boro_label_path and Path(boro_label_path).exists():
         with rasterio.open(boro_label_path) as src:
+            full_window = Window(0, 0, src.width, src.height)
+            needs_reproj = src.crs is not None and src.crs != rasterio.crs.CRS.from_epsg(4326)
             for lon in lon_bins:
                 for lat in lat_bins:
-                    w = win_from_bounds(lon, lat, lon + GRID_RESOLUTION_DEG, lat + GRID_RESOLUTION_DEG, src.transform)
+                    cell_bounds = (lon, lat, lon + GRID_RESOLUTION_DEG, lat + GRID_RESOLUTION_DEG)
+                    bounds = (
+                        transform_bounds("EPSG:4326", src.crs, *cell_bounds)
+                        if needs_reproj
+                        else cell_bounds
+                    )
+                    w = win_from_bounds(*bounds, src.transform)
                     try:
-                        w_clipped = w.intersection(rasterio.windows.Window(0, 0, src.width, src.height))
+                        w_clipped = w.intersection(full_window)
                     except rasterio.errors.WindowError:
                         continue
                     if w_clipped.width <= 0 or w_clipped.height <= 0:
                         continue
-                    w_int = w_clipped.round_offsets()
+                    w_int = w_clipped.round_offsets().round_lengths()
+                    try:
+                        w_int = w_int.intersection(full_window)
+                    except rasterio.errors.WindowError:
+                        continue
+                    if w_int.width <= 0 or w_int.height <= 0:
+                        continue
                     data = src.read(1, window=w_int)
                     boro_pixels = int((data == 100).sum())
                     # Keep every tile that touches the label footprint (Bangladesh), not only
@@ -177,9 +215,13 @@ def own_cell_mask(tile_id: str, transform: Any, shape: tuple[int, int], crs: str
     """
     from pyproj import Transformer
 
+    if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
+        raise ValueError(f"shape must be a pair of positive integers, got {shape!r}")
     min_lon, min_lat, max_lon, max_lat = parse_tile_id(tile_id)
     rows, cols = np.indices(shape)
-    xs = transform.c + (cols + 0.5) * transform.a
-    ys = transform.f + (rows + 0.5) * transform.e
+    col_c = cols + 0.5
+    row_c = rows + 0.5
+    xs = transform.c + col_c * transform.a + row_c * transform.b
+    ys = transform.f + col_c * transform.d + row_c * transform.e
     lon, lat = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(xs, ys)
     return (lon >= min_lon) & (lon < max_lon) & (lat >= min_lat) & (lat < max_lat)

@@ -27,7 +27,7 @@ from ricemap.model import (
 )
 from ricemap.s1 import query_s1_scenes
 from ricemap.tiles import generate_national_grid, get_tile_by_id, own_cell_mask
-from ricemap.validate import validate_district_predictions
+from ricemap.validate import summarize_validation, validate_district_predictions
 
 
 def main() -> None:
@@ -77,6 +77,7 @@ def main() -> None:
     p_train.add_argument("--epochs", type=int, default=5, help="Number of training epochs")
     p_train.add_argument("--batch-size", type=int, default=16384, help="Batch size")
     p_train.add_argument("--samples-per-epoch", type=int, default=200000, help="Random sample pixels per epoch")
+    p_train.add_argument("--seed", type=int, default=42, help="Random seed for training reproducibility")
     p_train.add_argument("--out", type=str, default="work/models/rice_model.pt", help="Path to save checkpoint")
 
     # 6. infer
@@ -99,7 +100,7 @@ def main() -> None:
     p_val.add_argument("--bbs-csv", type=str, required=True, help="Path to BBS district_rice_area.csv")
     p_val.add_argument("--year", type=int, required=True, help="Calendar year (2017, 2022, 2023)")
     p_val.add_argument("--out-csv", type=str, default="work/validation_district.csv", help="Output comparison CSV")
-    p_val.add_argument("--name-map-csv", type=str, default="data/district_name_map.csv", help="Output name map CSV")
+    p_val.add_argument("--name-map-csv", type=str, default="work/district_name_map.csv", help="Output name map CSV")
 
     args = parser.parse_args()
 
@@ -135,6 +136,8 @@ def main() -> None:
 
         train_ids = [t.strip() for t in args.train_tiles.split(",") if t.strip()]
         val_ids = [t.strip() for t in args.val_tiles.split(",") if t.strip()]
+        if not train_ids:
+            raise ValueError("At least one training tile ID is required (--train-tiles)")
 
         def _load_tile_arrays(tid: str) -> tuple[np.ndarray, np.ndarray]:
             c_p = Path(args.comp_dir) / f"{tid}_2017_timeseries.npz"
@@ -196,6 +199,7 @@ def main() -> None:
             batch_size=args.batch_size,
             samples_per_epoch=args.samples_per_epoch,
             device=device,
+            seed=args.seed,
         )
 
         save_checkpoint(
@@ -228,13 +232,17 @@ def main() -> None:
         )
 
     elif args.stage == "validate":
-        validate_district_predictions(
+        df_val = validate_district_predictions(
             pred_district_csv=args.pred_csv,
             bbs_csv_path=args.bbs_csv,
             calendar_year=args.year,
             out_csv=args.out_csv,
             name_map_csv=args.name_map_csv,
         )
+        summary = summarize_validation(df_val)
+        if not summary.empty:
+            print("\nValidation Summary (Validatable Seasons):")
+            print(summary.to_string(index=False))
 
 
 if __name__ == "__main__":

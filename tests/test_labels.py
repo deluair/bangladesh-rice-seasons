@@ -14,7 +14,11 @@ from ricemap.tiles import Tile
 
 
 def _write_label_tif(
-    path: Path, arr: np.ndarray, bounds: tuple[float, float, float, float], nodata: int = -128
+    path: Path,
+    arr: np.ndarray,
+    bounds: tuple[float, float, float, float],
+    nodata: float | int = -128,
+    dtype: str = "int16",
 ) -> None:
     h, w = arr.shape
     tr = from_bounds(*bounds, w, h)
@@ -25,12 +29,12 @@ def _write_label_tif(
         height=h,
         width=w,
         count=1,
-        dtype="int16",
+        dtype=dtype,
         crs="EPSG:4326",
         transform=tr,
         nodata=nodata,
     ) as dst:
-        dst.write(arr.astype(np.int16), 1)
+        dst.write(arr.astype(dtype), 1)
 
 
 def test_extract_tile_labels_fractions_valid_and_caching(tmp_path: Path) -> None:
@@ -75,6 +79,32 @@ def test_extract_tile_labels_fractions_valid_and_caching(tmp_path: Path) -> None
     cached = extract_tile_labels(tile, labels_dir, out_dir=out_dir, force=False)
     np.testing.assert_array_equal(cached["labels"], res["labels"])
     np.testing.assert_array_equal(cached["valid"], res["valid"])
+
+
+def test_extract_tile_labels_intersects_validity_across_seasons_and_handles_nan_nodata(tmp_path: Path) -> None:
+    """Valid mask must exclude pixels that are nodata in Aman/Boro even if valid in Aus, incl. float NaN nodata."""
+    tile = Tile(tile_id="89.4_24.2", min_lon=89.4, min_lat=24.2, max_lon=89.42, max_lat=24.22)
+    labels_dir = tmp_path / "labels_raw"
+    labels_dir.mkdir()
+    bounds = (89.39, 24.19, 89.43, 24.23)
+
+    # Aus valid everywhere; Aman has northern half as NaN nodata; Boro valid everywhere
+    aus = np.full((80, 80), 100.0, dtype=np.float32)
+    aman = np.full((80, 80), 100.0, dtype=np.float32)
+    aman[:40, :] = np.nan
+    boro = np.zeros((80, 80), dtype=np.float32)
+
+    _write_label_tif(labels_dir / "Aus_BGD_2017_V1.tif", aus, bounds, nodata=np.nan, dtype="float32")
+    _write_label_tif(labels_dir / "Aman_BGD_2017_V1.tif", aman, bounds, nodata=np.nan, dtype="float32")
+    _write_label_tif(labels_dir / "Boro_BGD_2017_V1.tif", boro, bounds, nodata=np.nan, dtype="float32")
+
+    res = extract_tile_labels(tile, labels_dir)
+    grid = tile.get_utm_grid()
+    valid_2d = res["valid"].reshape((grid["height"], grid["width"]))
+
+    # Northern half must be marked invalid because Aman is NaN there; southern half must be valid
+    assert valid_2d[: grid["height"] // 3, :].sum() == 0
+    assert valid_2d[2 * grid["height"] // 3 :, :].mean() > 0.95
 
 
 def test_extract_tile_labels_border_tile_does_not_shift_data(tmp_path: Path) -> None:

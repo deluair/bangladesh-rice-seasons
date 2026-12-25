@@ -2,12 +2,14 @@
 
 Fetches geoBoundaries gbOpen ADM2 (districts) and ADM3 (upazilas), records the exact
 license string, overlays administrative polygons with 20m prediction bitmasks in EPSG:32646,
-and computes seasonal rice area (ha) based on true pixel area on the UTM grid (0.04 ha/pixel).
+and computes ground rice area (ha) by dividing projected pixel area by the UTM Zone 46N
+areal scale factor at each tile centre (0.9992 to 1.0053 across the 413 Bangladesh tiles).
 """
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -16,18 +18,20 @@ import pandas as pd
 import rasterio
 import requests
 from pyproj import Proj, Transformer
+from rasterio.crs import CRS
 from rasterio.features import rasterize
+from shapely import make_valid
 from shapely.geometry import box, shape
 from shapely.ops import transform
 
-from ricemap.tiles import own_cell_mask, parse_tile_id
+from ricemap.tiles import TARGET_CRS, extract_tile_id_from_filename, own_cell_mask, parse_tile_id
 
 GEOBOUNDARIES_API = {
     "ADM2": "https://www.geoboundaries.org/api/current/gbOpen/BGD/ADM2/",
     "ADM3": "https://www.geoboundaries.org/api/current/gbOpen/BGD/ADM3/",
 }
-PIXEL_AREA_HA = 0.04  # 20m x 20m UTM grid = 400 m2 = 0.04 ha (grid units, before scale correction)
-UTM = Proj("EPSG:32646")
+PIXEL_AREA_HA = 0.04  # Nominal 20m x 20m UTM grid = 400 m2 = 0.04 ha (before areal scale correction)
+UTM = Proj(TARGET_CRS)
 
 
 def fetch_admin_boundaries(
@@ -92,13 +96,15 @@ def aggregate_rice_area_by_admin(
 ) -> pd.DataFrame:
     """Aggregate predicted seasonal rice area by administrative unit.
 
-    Overlays each 20m uint8 classification GeoTIFF with reprojected administrative polygons.
-    Computes area in hectares as pixel count x 0.04 ha / UTM areal scale factor at the tile centre.
+    Overlays each projected uint8 classification GeoTIFF with reprojected administrative polygons.
+    Computes ground area in hectares as pixel count x grid pixel area / UTM areal scale factor
+    at the tile centre (0.9992 near 93E to 1.0053 near 88E across Bangladesh).
     """
     gj, api_meta = fetch_admin_boundaries(level=admin_level, cache_dir=cache_dir)
     license_field = api_meta.get("boundaryLicense", "")
 
-    wgs84_to_utm = Transformer.from_crs("EPSG:4326", "EPSG:32646", always_xy=True).transform
+    wgs84_to_utm = Transformer.from_crs("EPSG:4326", TARGET_CRS, always_xy=True).transform
+    expected_crs = CRS.from_string(TARGET_CRS)
 
     # Prepare features and reproject geometries to EPSG:32646
     admin_units = []
@@ -106,6 +112,8 @@ def aggregate_rice_area_by_admin(
         props = feat["properties"]
         geom_wgs = shape(feat["geometry"])
         geom_utm = transform(wgs84_to_utm, geom_wgs)
+        if not geom_utm.is_valid:
+            geom_utm = make_valid(geom_utm)
         admin_units.append({
             "shapeID": props.get("shapeID", ""),
             "shapeName": props.get("shapeName", ""),
@@ -115,7 +123,7 @@ def aggregate_rice_area_by_admin(
             "bounds_utm": geom_utm.bounds,
         })
 
-    # Accumulators for pixel counts
+    # Accumulators for pixel counts and scale-corrected areas
     counts: dict[str, dict[str, int]] = {
         u["shapeID"]: {"Aus": 0, "Aman": 0, "Boro": 0, "any_rice": 0, "total_pixels": 0}
         for u in admin_units
@@ -124,26 +132,34 @@ def aggregate_rice_area_by_admin(
         u["shapeID"]: {"Aus": 0.0, "Aman": 0.0, "Boro": 0.0, "any_rice": 0.0, "total": 0.0} for u in admin_units
     }
 
+    seen_tile_ids: set[str] = set()
     for tif_p in pred_tifs:
         tif_p = Path(tif_p)
         if not tif_p.exists():
             raise FileNotFoundError(f"Prediction file not found: {tif_p}")
 
+        tile_id = extract_tile_id_from_filename(tif_p)
+        if tile_id in seen_tile_ids:
+            raise ValueError(f"Duplicate tile_id {tile_id!r} in pred_tifs (would double-count pixels)")
+        seen_tile_ids.add(tile_id)
+
         with rasterio.open(tif_p) as src:
+            if src.crs is not None and src.crs != expected_crs:
+                raise ValueError(f"Expected prediction raster CRS {TARGET_CRS}, got {src.crs} in {tif_p}")
             data = src.read(1)
             t_bounds = src.bounds
             tile_box = box(t_bounds.left, t_bounds.bottom, t_bounds.right, t_bounds.top)
             t_transform = src.transform
             t_shape = src.shape
             # Neighbouring tile grids overlap; count each pixel in exactly one tile.
-            tile_id = "_".join(tif_p.name.split("_")[:2])
-            own = own_cell_mask(tile_id, t_transform, t_shape)
+            own = own_cell_mask(tile_id, t_transform, t_shape, crs=TARGET_CRS)
             if src.nodata is not None:
                 own &= data != src.nodata
-            # True ground area of a 20 m UTM pixel: 0.04 ha divided by the UTM areal scale
-            # factor at the tile centre (1.002 to 1.006 across Bangladesh).
+            # True ground area of a UTM pixel: projected pixel area (0.04 ha at 20 m)
+            # divided by the UTM areal scale factor at the tile centre (0.9992 to 1.0053 across Bangladesh).
             lon0, lat0, lon1, lat1 = parse_tile_id(tile_id)
-            px_ha = PIXEL_AREA_HA / UTM.get_factors((lon0 + lon1) / 2, (lat0 + lat1) / 2).areal_scale
+            grid_pixel_area_ha = abs(float(t_transform.a) * float(t_transform.e)) / 10000.0
+            px_ha = grid_pixel_area_ha / UTM.get_factors((lon0 + lon1) / 2, (lat0 + lat1) / 2).areal_scale
 
             # Unpack bitmask:
             # bit 1 = Aus, bit 2 = Aman, bit 4 = Boro
@@ -163,7 +179,7 @@ def aggregate_rice_area_by_admin(
                 if clipped_geom.is_empty:
                     continue
 
-                # Rasterize polygon into tile grid
+                # Rasterize polygon into tile grid (pixel-centre inclusion prevents boundary double-counting)
                 poly_mask = (
                     rasterize(
                         [(clipped_geom, 1)],
@@ -203,7 +219,6 @@ def aggregate_rice_area_by_admin(
     for u in admin_units:
         sid = u["shapeID"]
         c = counts[sid]
-        # Only include units that have some pixels in the processed area, or include all with 0
         rows.append({
             "admin_level": admin_level,
             "shape_id": sid,
@@ -223,13 +238,20 @@ def aggregate_rice_area_by_admin(
         })
 
     df = pd.DataFrame(rows)
-    # Sort by unit name
-    df.sort_values(by=["unit_name"], inplace=True)
+    # Deterministic sort (breaks upazila name ties via shape_id)
+    df.sort_values(by=["unit_name", "shape_id"], inplace=True)
+    df.reset_index(drop=True, inplace=True)
 
     if out_csv:
         out_p = Path(out_csv)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(out_p, index=False)
+        tmp_csv = out_p.parent / f".{out_p.name}.{os.getpid()}.tmp"
+        try:
+            df.to_csv(tmp_csv, index=False)
+            os.replace(tmp_csv, out_p)
+        finally:
+            if tmp_csv.exists():
+                tmp_csv.unlink()
         print(f"Saved {admin_level} aggregated rice area to {out_p}")
 
     return df

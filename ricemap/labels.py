@@ -9,17 +9,26 @@ Records the count and share of ambiguous pixels (fraction in [0.25, 0.75]).
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import rasterio
-from rasterio.warp import Resampling, reproject
+from rasterio.warp import Resampling, reproject, transform_bounds
+from rasterio.windows import Window
 from rasterio.windows import from_bounds as win_from_bounds
 
 from ricemap.tiles import Tile
 
 SEASONS = ["Aus", "Aman", "Boro"]
+
+
+def _is_nodata_mask(arr: np.ndarray, nodata: float | int) -> np.ndarray:
+    """Return boolean mask of nodata cells, handling NaN nodata values safely."""
+    if isinstance(nodata, (float, np.floating)) and np.isnan(nodata):
+        return np.isnan(arr)
+    return arr == nodata
 
 
 def extract_tile_labels(
@@ -32,6 +41,7 @@ def extract_tile_labels(
 
     Returns a dictionary containing:
       - labels: uint8 array of shape [pixels, 3] (0=Aus, 1=Aman, 2=Boro)
+      - valid: uint8 array of shape [pixels] (1 where >=50% of 10m cells are non-nodata across all 3 seasons)
       - fractions: float32 array of shape [pixels, 3] with exact fractions in [0, 1]
       - ambiguous_counts: dict of counts per season where fraction in [0.25, 0.75]
       - ambiguous_shares: dict of fractions per season
@@ -70,7 +80,7 @@ def extract_tile_labels(
 
     fractions_list = []
     binary_list = []
-    valid_mask = None
+    valid_mask: np.ndarray | None = None
     ambiguous_counts = {}
     ambiguous_shares = {}
     positive_counts = {}
@@ -82,18 +92,28 @@ def extract_tile_labels(
             raise FileNotFoundError(f"Label file not found: {label_file}")
 
         with rasterio.open(label_file) as src:
-            # Read boundless window covering tile bbox so border tiles extending past the
-            # raster edge keep an exact shape/transform match, filling outside cells with nodata.
+            # Read boundless window covering tile bounds (padded by 2 source pixels so
+            # 20 m boundary pixels average real adjacent 10 m cells when available).
             nodata = src.nodata if src.nodata is not None else -128
-            src_win = win_from_bounds(*tile.bbox, src.transform).round_offsets().round_lengths()
+            needs_reproj = src.crs is not None and src.crs != rasterio.crs.CRS.from_epsg(4326)
+            src_bounds = transform_bounds("EPSG:4326", src.crs, *tile.bbox) if needs_reproj else tuple(tile.bbox)
+            base_win = win_from_bounds(*src_bounds, src.transform).round_offsets().round_lengths()
+            pad = 2
+            src_win = Window(
+                col_off=base_win.col_off - pad,
+                row_off=base_win.row_off - pad,
+                width=base_win.width + 2 * pad,
+                height=base_win.height + 2 * pad,
+            )
             src_data = src.read(1, window=src_win, boundless=True, fill_value=nodata)
             win_transform = rasterio.windows.transform(src_win, src.transform)
 
+            is_nd = _is_nodata_mask(src_data, nodata)
             # Map values: 100 -> 1.0 (rice), 0 -> 0.0 (non-rice), nodata -> NaN
             binary_10m = np.where(
-                src_data == 100,
-                1.0,
-                np.where(src_data == nodata, np.nan, 0.0),
+                is_nd,
+                np.nan,
+                np.where(src_data == 100, 1.0, 0.0),
             ).astype(np.float32)
 
             # Resample to 20m UTM grid using average resampling
@@ -111,20 +131,19 @@ def extract_tile_labels(
             )
 
             # Footprint: a 20 m pixel is valid if >= half of its 10 m cells are inside the
-            # label footprint (not nodata). Outside pixels (India, sea) are excluded from
-            # training and evaluation. The three rasters share one footprint; take Aus.
-            if valid_mask is None:
-                valid_frac = np.zeros((dst_height, dst_width), dtype=np.float32)
-                reproject(
-                    source=(src_data != nodata).astype(np.float32),
-                    destination=valid_frac,
-                    src_transform=win_transform,
-                    src_crs=src.crs,
-                    dst_transform=dst_transform,
-                    dst_crs=dst_crs,
-                    resampling=Resampling.average,
-                )
-                valid_mask = (valid_frac >= 0.5).ravel().astype(np.uint8)
+            # label footprint (not nodata) across all three seasonal rasters.
+            valid_frac = np.zeros((dst_height, dst_width), dtype=np.float32)
+            reproject(
+                source=(~is_nd).astype(np.float32),
+                destination=valid_frac,
+                src_transform=win_transform,
+                src_crs=src.crs,
+                dst_transform=dst_transform,
+                dst_crs=dst_crs,
+                resampling=Resampling.average,
+            )
+            season_valid = (valid_frac >= 0.5).ravel().astype(np.uint8)
+            valid_mask = season_valid if valid_mask is None else (valid_mask & season_valid)
 
             # Infill any edge nodata with 0.0
             dst_frac = np.nan_to_num(dst_frac, nan=0.0)
@@ -172,13 +191,20 @@ def extract_tile_labels(
             "positive_counts": positive_counts,
             "positive_shares": positive_shares,
         }
-        np.savez_compressed(
-            out_npz,
-            labels=labels_array,
-            valid=valid_mask,
-            fractions=fractions_array,
-            metadata=json.dumps(meta_dict),
-        )
+        tmp_npz = out_npz.parent / f".{out_npz.name}.{os.getpid()}.tmp"
+        try:
+            with open(tmp_npz, "wb") as f:
+                np.savez_compressed(
+                    f,
+                    labels=labels_array,
+                    valid=valid_mask,
+                    fractions=fractions_array,
+                    metadata=json.dumps(meta_dict),
+                )
+            os.replace(tmp_npz, out_npz)
+        finally:
+            if tmp_npz.exists():
+                tmp_npz.unlink()
         res["npz_path"] = str(out_npz)
 
     return res

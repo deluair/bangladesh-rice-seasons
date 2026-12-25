@@ -13,6 +13,7 @@ import torch
 from ricemap.infer import run_tile_inference
 from ricemap.model import (
     BaselineLogisticRegression,
+    PositionalEncoding,
     TemporalRiceCNN,
     TemporalRiceTransformer,
     compute_metrics,
@@ -28,12 +29,15 @@ from ricemap.tiles import get_tile_by_id
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_model_architectures_output_shapes() -> None:
+def test_model_architectures_output_shapes_and_odd_positional_encoding() -> None:
     x = torch.randn(8, 2, 30)
     assert TemporalRiceCNN()(x).shape == (8, 3)
     assert TemporalRiceTransformer()(x).shape == (8, 3)
     assert BaselineLogisticRegression()(x).shape == (8, 3)
     assert BaselineLogisticRegression()(x.reshape(8, -1)).shape == (8, 3)
+    # Odd d_model must not crash PositionalEncoding
+    pe = PositionalEncoding(d_model=15, max_len=40)
+    assert pe(torch.zeros(2, 30, 15)).shape == (2, 30, 15)
 
 
 def test_spatial_tile_split_matches_published_split_json() -> None:
@@ -52,25 +56,36 @@ def test_spatial_tile_split_matches_published_split_json() -> None:
     two = spatial_tile_split(["b", "a"], seed=42)
     assert len(two["train"]) == 1 and len(two["val"]) == 0 and len(two["test"]) == 1
 
+    # Duplicate tile IDs must be rejected to prevent spatial leakage
+    with pytest.raises(ValueError, match="duplicates"):
+        spatial_tile_split(["89.4_24.2", "89.4_24.2", "89.6_24.2"])
+
     with pytest.raises(ValueError, match=r"sum to 1\.0"):
         spatial_tile_split(["a", "b", "c"], train_ratio=0.5, val_ratio=0.5, test_ratio=0.5)
 
 
-def test_compute_normalization_stats_float64_precision() -> None:
-    # Large constant offset + tiny variance stresses float32 vs float64 variance accumulation
+def test_compute_normalization_stats_chan_parallel_precision_and_guards() -> None:
+    # Extreme constant offset (1e8) + small noise (0.5) destroys naive E[X^2] - E[X]^2,
+    # while Chan's parallel Welford algorithm remains accurate in float64.
     rng = np.random.default_rng(0)
-    base = np.full((1000, 30, 2), 1e4, dtype=np.float32)
-    noise = rng.normal(0.0, 0.5, size=(1000, 30, 2)).astype(np.float32)
+    base = np.full((1000, 30, 2), 1e8, dtype=np.float64)
+    noise = rng.normal(0.0, 0.5, size=(1000, 30, 2))
     arr = base + noise
-    means, stds = compute_normalization_stats([arr[:500], arr[500:]])
+    empty = np.empty((0, 30, 2), dtype=np.float64)
+    means, stds = compute_normalization_stats([empty, arr[:300], arr[300:750], arr[750:]])
 
     assert means.shape == (1, 1, 2)
     assert stds.shape == (1, 1, 2)
-    assert means[0, 0, 0] == pytest.approx(float(arr[:, :, 0].astype(np.float64).mean()), rel=1e-4)
-    assert stds[0, 0, 0] == pytest.approx(float(arr[:, :, 0].astype(np.float64).std()), rel=1e-2)
+    assert means[0, 0, 0] == pytest.approx(float(arr[:, :, 0].mean()), rel=1e-6)
+    assert stds[0, 0, 0] == pytest.approx(float(noise[:, :, 0].std()), rel=1e-4)
+    assert stds[0, 0, 1] == pytest.approx(float(noise[:, :, 1].std()), rel=1e-4)
 
     with pytest.raises(ValueError, match="at least one observation"):
         compute_normalization_stats([])
+    with pytest.raises(ValueError, match="non-finite"):
+        bad = np.zeros((4, 30, 2), dtype=np.float32)
+        bad[0, 0, 0] = np.nan
+        compute_normalization_stats([bad])
 
 
 @pytest.mark.parametrize("model_type", ["cnn", "transformer", "logistic_regression", "baseline"])
@@ -115,10 +130,9 @@ def test_load_checkpoint_unknown_type_raises(tmp_path: Path) -> None:
 
 
 def test_train_infer_calibrate_evaluate_pipeline_cpu(tmp_path: Path) -> None:
-    torch.manual_seed(0)
     rng = np.random.default_rng(7)
 
-    # Synthetic tile with clearly separable seasonal signatures (8 x 8 = 64 pixels at coarse res)
+    # Synthetic tile with clearly separable seasonal signatures at coarse 3000 m resolution
     tile = get_tile_by_id("89.4_24.2")
     grid = tile.get_utm_grid(res=3000.0)
     h, w = grid["height"], grid["width"]
@@ -138,7 +152,8 @@ def test_train_infer_calibrate_evaluate_pipeline_cpu(tmp_path: Path) -> None:
     means, stds = compute_normalization_stats([data])
     x_norm = (data.astype(np.float32) - means) / stds
 
-    # Train on float16 directly as well to verify dtype safety
+    # Deterministic seeded training on float16 directly reproduces identical losses
+    torch.manual_seed(0)
     model = BaselineLogisticRegression()
     train_res = train_model(
         model,
@@ -151,11 +166,13 @@ def test_train_infer_calibrate_evaluate_pipeline_cpu(tmp_path: Path) -> None:
         lr=0.1,
         samples_per_epoch=None,
         device=torch.device("cpu"),
+        seed=42,
     )
     assert train_res["val_metrics"] is not None
     assert train_res["val_metrics"]["Aus"]["f1"] > 0.9
     assert train_res["val_metrics"]["Aman"]["f1"] > 0.9
     assert train_res["val_metrics"]["Boro"]["f1"] > 0.9
+    assert train_res["val_metrics"]["Boro"]["mcc"] > 0.85
 
     ckpt = tmp_path / "logreg.pt"
     save_checkpoint(model, means, stds, "logistic_regression", ckpt)
@@ -183,27 +200,30 @@ def test_train_infer_calibrate_evaluate_pipeline_cpu(tmp_path: Path) -> None:
         metadata=json.dumps({"tile_id": tile.tile_id}),
     )
 
-    # Calibrate and evaluate
+    # Calibrate and evaluate (also verify missing tile is excluded from evaluated tile count)
     best_thr = calibrate(ckpt, [tile.tile_id], comp_dir, labels_dir)
     assert len(best_thr) == 3
-    eval_res = evaluate(ckpt, [tile.tile_id], comp_dir, labels_dir)
+    eval_res = evaluate(ckpt, [tile.tile_id, "99.0_99.0"], comp_dir, labels_dir)
+    assert eval_res["tiles"] == 1
     assert eval_res["pixels"] > 0
     assert eval_res["Aus"]["iou"] > 0.85
     assert eval_res["Aman"]["iou"] > 0.85
     assert eval_res["Boro"]["iou"] > 0.85
 
-    # Run tile inference and check bitmask GeoTIFF
+    # Run tile inference and check bitmask GeoTIFF and dynamic pixel_area_ha (3000m^2 / 10000 = 900 ha)
     pred_dir = tmp_path / "predictions"
     summary = run_tile_inference(ckpt, comp_npz, out_dir=pred_dir, device=torch.device("cpu"))
     out_tif = Path(summary["out_tif"])
     assert out_tif.exists()
     assert out_tif.name == f"{tile.tile_id}_2017_rice_20m.tif"
+    assert summary["pixel_area_ha"] == pytest.approx(900.0)
 
     with rasterio.open(out_tif) as src:
         bitmask = src.read(1)
         assert bitmask.dtype == np.uint8
         assert bitmask.shape == (h, w)
         assert bitmask.max() <= 7
+        assert src.tags()["bits"] == "1=Aus, 2=Aman, 4=Boro"
         assert int(((bitmask & 1) > 0).sum()) == summary["counts"]["Aus"]
         assert int(((bitmask & 2) > 0).sum()) == summary["counts"]["Aman"]
         assert int(((bitmask & 4) > 0).sum()) == summary["counts"]["Boro"]
@@ -212,6 +232,62 @@ def test_train_infer_calibrate_evaluate_pipeline_cpu(tmp_path: Path) -> None:
     cached_summary = run_tile_inference(ckpt, comp_npz, out_dir=pred_dir, device=torch.device("cpu"), force=False)
     assert cached_summary == summary
 
-    # Direct compute_metrics sanity check
+    # Direct compute_metrics sanity check including MCC and all-zero degenerate case
     cm = compute_metrics(labels, labels)
     assert cm["Boro"]["iou"] == 1.0
+    assert cm["Boro"]["mcc"] == 1.0
+    zeros = np.zeros((10, 3), dtype=np.uint8)
+    cm_zero = compute_metrics(zeros, zeros)
+    assert cm_zero["Aus"]["iou"] == 0.0
+    assert cm_zero["Aus"]["mcc"] == 0.0
+
+
+def test_calibrate_preserves_other_seasons_when_one_season_has_zero_positives(tmp_path: Path) -> None:
+    """If Aus has 0 validation positives, Aus keeps 0.5 while Aman & Boro are still calibrated."""
+    tile = get_tile_by_id("89.4_24.2")
+    grid = tile.get_utm_grid(res=3000.0)
+    h, w = grid["height"], grid["width"]
+    n_pix = h * w
+
+    rng = np.random.default_rng(11)
+    data = rng.normal(-14.0, 0.4, size=(n_pix, 30, 2)).astype(np.float16)
+    labels = np.zeros((n_pix, 3), dtype=np.uint8)
+    # Aus has 0 positives; Aman and Boro have strong signals
+    labels[: n_pix // 2, 1] = 1
+    data[: n_pix // 2, 18:24, 1] = -4.0
+    labels[n_pix // 2 :, 2] = 1
+    data[n_pix // 2 :, 2:8, 0] = -3.0
+
+    means, stds = compute_normalization_stats([data])
+    x_norm = (data.astype(np.float32) - means) / stds
+    model = BaselineLogisticRegression()
+    train_model(model, x_norm, labels, epochs=10, batch_size=64, lr=0.1, samples_per_epoch=None, seed=1)
+
+    ckpt = tmp_path / "partial.pt"
+    save_checkpoint(model, means, stds, "logistic_regression", ckpt)
+
+    comp_dir, labels_dir = tmp_path / "c", tmp_path / "l"
+    comp_dir.mkdir()
+    labels_dir.mkdir()
+    np.savez_compressed(
+        comp_dir / f"{tile.tile_id}_2017_timeseries.npz",
+        data=data,
+        dst_crs=grid["crs"],
+        dst_transform=np.array(grid["transform"])[:6],
+        dst_shape=np.array([h, w]),
+        metadata=json.dumps({"tile_id": tile.tile_id, "year": 2017}),
+    )
+    np.savez_compressed(
+        labels_dir / f"{tile.tile_id}_labels_2017.npz",
+        labels=labels,
+        valid=np.ones(n_pix, dtype=np.uint8),
+        fractions=labels.astype(np.float32),
+        metadata=json.dumps({"tile_id": tile.tile_id}),
+    )
+
+    thr = calibrate(ckpt, [tile.tile_id], comp_dir, labels_dir)
+    assert thr[0] == 0.5  # Aus had zero validation positives
+    _, _, _, extra = load_checkpoint(ckpt, device=torch.device("cpu"))
+    assert extra["thresholds"] == thr
+    assert extra["val_iou_at_threshold"][1] > 0.8
+    assert extra["val_iou_at_threshold"][2] > 0.8

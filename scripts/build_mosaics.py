@@ -9,6 +9,7 @@ so overlapping tile grids are not double counted. 255 = no data.
 from __future__ import annotations
 
 import argparse
+import os
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,7 +19,7 @@ from rasterio.enums import Resampling
 from rasterio.merge import merge
 
 from ricemap.national import YEARS
-from ricemap.tiles import own_cell_mask
+from ricemap.tiles import TARGET_CRS, extract_tile_id_from_filename, own_cell_mask
 
 
 def build_year_mosaic(pred_tifs: Sequence[str | Path], out_path: str | Path) -> Path:
@@ -33,11 +34,19 @@ def build_year_mosaic(pred_tifs: Sequence[str | Path], out_path: str | Path) -> 
     with tempfile.TemporaryDirectory(prefix="ricemap_mosaic_") as tmp_dir:
         tmp = Path(tmp_dir)
         srcs: list[Path] = []
+        mosaic_crs = None
         for tif in tif_paths:
-            tid = "_".join(tif.name.split("_")[:2])
+            tid = extract_tile_id_from_filename(tif)
             with rasterio.open(tif) as s:
+                if mosaic_crs is None:
+                    mosaic_crs = s.crs
+                elif s.crs != mosaic_crs:
+                    raise ValueError(f"CRS mismatch in {tif}: {s.crs} != {mosaic_crs}")
+                crs_str = str(s.crs) if s.crs is not None else TARGET_CRS
                 arr_tile = s.read(1)
-                arr_tile[~own_cell_mask(tid, s.transform, s.shape)] = 255
+                if s.nodata is not None and s.nodata != 255:
+                    arr_tile[arr_tile == s.nodata] = 255
+                arr_tile[~own_cell_mask(tid, s.transform, s.shape, crs=crs_str)] = 255
                 prof = s.profile | {"nodata": 255}
                 if not prof.get("tiled", False):
                     prof.pop("blockxsize", None)
@@ -48,13 +57,16 @@ def build_year_mosaic(pred_tifs: Sequence[str | Path], out_path: str | Path) -> 
             srcs.append(masked_tif)
 
         arr, tr = merge([str(p) for p in srcs], nodata=255, method="first")
+        crs_out = mosaic_crs if mosaic_crs is not None else TARGET_CRS
+        res_m = abs(float(tr.a))
+        pixel_tag = f"{round(res_m)} m" if abs(res_m - round(res_m)) < 1e-6 else f"{res_m:g} m"
         mosaic_prof = {
             "driver": "GTiff",
             "dtype": "uint8",
             "count": 1,
             "width": arr.shape[2],
             "height": arr.shape[1],
-            "crs": "EPSG:32646",
+            "crs": crs_out,
             "transform": tr,
             "nodata": 255,
             "compress": "deflate",
@@ -64,10 +76,16 @@ def build_year_mosaic(pred_tifs: Sequence[str | Path], out_path: str | Path) -> 
             "blockysize": 512,
             "BIGTIFF": "IF_SAFER",
         }
-        with rasterio.open(out_p, "w", **mosaic_prof) as d:
-            d.write(arr[0], 1)
-            d.build_overviews([2, 4, 8, 16, 32], Resampling.nearest)
-            d.update_tags(bits="1=Aus, 2=Aman, 4=Boro; 255=no data", crs="EPSG:32646", pixel="20 m")
+        tmp_out = out_p.parent / f".{out_p.name}.{os.getpid()}.tmp.tif"
+        try:
+            with rasterio.open(tmp_out, "w", **mosaic_prof) as d:
+                d.write(arr[0], 1)
+                d.build_overviews([2, 4, 8, 16, 32], Resampling.nearest)
+                d.update_tags(bits="1=Aus, 2=Aman, 4=Boro; 255=no data", crs=str(crs_out), pixel=pixel_tag)
+            os.replace(tmp_out, out_p)
+        finally:
+            if tmp_out.exists():
+                tmp_out.unlink()
 
     print(f"{out_p}: {out_p.stat().st_size:,} bytes, shape {arr.shape[1:]}")
     return out_p
