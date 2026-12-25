@@ -4,16 +4,16 @@ National 20 m seasonal paddy rice mapping for Bangladesh (**Aus**, **Aman**, and
 
 ## Motivation & Policy Context
 
-Bangladesh cultivates paddy rice across three overlapping annual cropping seasons:
-- **Aus** (pre-monsoon rainfed, April–August; 7.4% of BBS 2022-23 national rice output)
-- **Aman** (monsoon rainfed/floodplain, July–December; 39.5% of output)
-- **Boro** (dry-season irrigated, January–May; 53.1% of output at 4.28 MT/ha implied yield)
+Bangladesh cultivates paddy rice across three overlapping annual cropping seasons. In the latest signed **BBS FY 2025-26 Final** crop estimates (signed `2026-12-21`, total **`41.106 million MT`** of clean rice across **`11.520 million ha`**, `3.568 MT/ha`, `+1.17%` YoY vs `40.630M MT` in FY 2024-25):
+- **Aus** (pre-monsoon rainfed, April–August): **`2.708 million MT`** (`6.6%` of output; `0.945M ha`, `2.865 MT/ha`, `-3.05%` YoY)
+- **Aman** (monsoon rainfed/floodplain, July–December): **`17.359 million MT`** (`42.2%` of output; `5.735M ha`, `3.027 MT/ha`, `+5.11%` YoY)
+- **Boro** (dry-season irrigated, January–May): **`21.039 million MT`** (`51.2%` of output; `4.839M ha`, `4.347 MT/ha`, `-1.33%` YoY)
 
-In the BBS *Yearbook of Agricultural Statistics 2023* reference baseline (`2022-23` crop year; sum of 64 districts in [`data/bbs/district_rice_area.csv`](data/bbs/district_rice_area.csv)), Bangladesh harvested **39.10 million MT** of rice across **11.64 million gross hectares** (Boro 20.77M MT / 4.85M ha, Aman 15.43M MT / 5.72M ha, Aus 2.90M MT / 1.06M ha). Official district estimates arrive annually with a publication lag and no sub-district spatial detail, while monsoon cloud cover blocks optical remote sensing throughout Aus and Aman.
+Official district surveys arrive annually with a publication lag and no sub-district spatial grid, while monsoon cloud cover blocks optical remote sensing throughout Aus and Aman. Measurement and revision gaps remain large: BBS's signed December 21, 2026 final Boro release (`21.039 MMT`) revised down the provisional DAE estimate cited in FPMU's *Bangladesh Food Situation Report* Vol. 145 (`22.53 MMT` Boro / `42.60 MMT` total) by **`-1.491 MMT` (`-6.62%`)**, and BBS's final FY 2025-26 total (`41.106 MMT`) sits **`+9.18%` (`+3.46 MMT`)** above USDA FAS PSD's MY 2025/26 milled-rice estimate (`37.65 MMT`; Dec 10, 2026 WASDE; MY 2026/27 forecast `36.90 MMT`).
 
-**Current Macro-Food Context (primary official releases checked `2026-12-25`):** Timely sub-district seasonal acreage tracking directly informs food-stock procurement, irrigation energy pricing, and fertilizer allocation. As of late December 2026, Bangladesh's public foodgrain reserve stood at **1,780,796 MT of rice** (`2,096,911 MT` total excluding floating stocks; Ministry of Food live portal, ref. `2026-12-23`), Dhaka coarse rice traded at **BDT 39–44/kg wholesale** and **BDT 45–52/kg retail** (MoFood/DAM, `2026-12-24`), food CPI inflation printed **6.44% YoY** against **7.97%** headline inflation with nominal agricultural wage growth at **7.64% YoY** (BBS, November 2026), and real agriculture GDP grew **2.78%** in FY2025-26 provisional (up from **2.42%** in FY2024-25 final; BBS). On the irrigated Boro cost side, the LT-B agricultural irrigation power tariff stands at **BDT 6.04/kWh** (BERC Order No. 2026/22, effective June 2026) while fertilizer plants received **199.3 MMCFD** of natural gas against **329.0 MMCFD** max demand on `2026-12-24` (Petrobangla) at **BDT 29.25/m³** (BERC Order No. 2025/20).
+**Current Macro-Food & Input Context (primary official releases checked `2026-12-25`):** Independent seasonal acreage tracking directly informs food-stock procurement, import timing, irrigation power pricing, and fertilizer gas allocation. For FY 2026-27, DAE targets **`22.848 MMT`** of Boro across **`5.055M ha`** (`4.52 MT/ha`; `2026-11-09`), following FY 2025-26 foodgrain imports of **`8.60 MMT`** (`1.27 MMT` rice + `7.33 MMT` wheat; FPMU Vol. 145) and a **`+39.13%` YoY** rise in benchmark Thai 5% rice to **`$512.00/mt`** alongside urea at **`$414.40/mt`** (World Bank Pink Sheet, Nov 2026, released `2026-12-02`). Domestically, Bangladesh's public foodgrain reserve held **`1,780,796 MT` of rice** (`2,096,911 MT` total excluding floating stocks; `2,102,298 MT` including floating; Ministry of Food live portal, ref. `2026-12-23`), Dhaka coarse rice (Guti Swarna) traded at **`BDT 39–44/kg` wholesale** and **`BDT 45–52/kg` retail** (MoFood/DAM, `2026-12-24`), food CPI inflation printed **`6.44%` YoY** against **`7.97%`** headline inflation with nominal agricultural wage growth at **`7.64%` YoY** (BBS, November 2026), and real agriculture GDP grew **`2.78%`** in FY 2025-26 provisional (up from **`2.42%`** in FY 2024-25 final; BBS; agriculture accounted for **`11.42%`** of GDP in 2025 per World Bank WDI `2026-12-16` release). On the irrigated Boro cost side, the LT-B agricultural irrigation power tariff stands at **`BDT 6.04/kWh`** (BERC Order No. 2026/22 & Review Order 2026/01, effective June 2026), while fertilizer plants received **`199.3 MMCFD`** of natural gas against **`329.0 MMCFD`** max demand on `2026-12-24` (Petrobangla) at **`BDT 29.25/m³`** (BERC Order No. 2025/20, effective December 2025).
 
-*Vintage note:* The satellite panel published in [`results/`](results/) covers **2017**, **2022**, and **2023**, and district-level validation uses the **BBS Yearbook 2023** (`2021-22` and `2022-23` crop years). All pipeline modules dynamically support newer Sentinel-1 calendar years and newer BBS crop-year tables once supplied.
+*Validation Baseline & Vintage Note:* The satellite panel published in [`results/`](results/) covers **2017**, **2022**, and **2023**, and district-level econometric validation is anchored to the **BBS *Yearbook of Agricultural Statistics 2023*** (`2021-22` and `2022-23` crop years; [`data/bbs/district_rice_area.csv`](data/bbs/district_rice_area.csv)), in which Bangladesh harvested **39.10 million MT** across **11.64 million gross ha** in `2022-23` (Boro 20.77M MT / 4.85M ha at 4.28 MT/ha, Aman 15.43M MT / 5.72M ha, Aus 2.90M MT / 1.06M ha). BBS has since published the *Yearbook of Agricultural Statistics 2025* (FY 2024-25, released `2026-06-30`) and the signed FY 2025-26 seasonal finals above; all pipeline modules dynamically support newer Sentinel-1 calendar years and newer BBS crop-year tables once supplied.
 
 ## Pipeline Architecture & Methodology
 
@@ -79,7 +79,7 @@ All published outputs live in [`results/`](results/): `district_area_{2017,2022,
 | **Any rice (net physical area, ha)** | **6,474,659** | **6,430,428** | **6,361,969** |
 | **Implied rice cropping intensity (gross / net)** | **1.74** | **1.62** | **1.63** |
 
-Mapped polygon area inside the 64 ADM2 boundaries is **13,985,088 ha** (`350,126,489` pixels) versus a geodesic polygon area of **13,985,202 ha** (103 ha of border slivers outside the 413-tile grid). ADM2 (64 districts) and ADM3 (544 upazilas) national sums agree within `0.15 ha` across every year and season, and every administrative unit satisfies exact physical set bounds (`max(s) <= any_rice <= sum(s)` and `<= total`).
+Mapped polygon area inside the 64 ADM2 boundaries is **13,985,088 ha** (`350,126,489` pixels) versus a geodesic polygon area of **13,985,202 ha** (a 114 ha / 0.0008% net difference from border slivers outside the 413-tile grid and 20 m boundary discretization). ADM2 (64 districts) and ADM3 (544 upazilas) national sums agree within **0.15 ha** across every rice season and within **0.20 ha** on total mapped area across all three years, and every administrative unit satisfies exact physical set bounds (`max(s) <= any_rice <= sum(s)` and `<= total`). Gross totals are rounded from exact unrounded district sums (displayed seasonal integers may differ from their sum by ±1 ha).
 
 ### Held-Out 2017 Pixel-Level Test Metrics
 
@@ -145,7 +145,7 @@ From [`results/gap_summary.json`](results/gap_summary.json):
 | [`notebooks/national_run.ipynb`](notebooks/national_run.ipynb) | Reproducible Colab GPU notebook for the full national run |
 | [`data/bbs/district_rice_area.csv`](data/bbs/district_rice_area.csv) | Extracted BBS *Yearbook of Agricultural Statistics 2023* district tables |
 | [`results/`](results/) | Published ADM2/ADM3 area tables, validation tables, split, test metrics, and gap summary |
-| [`tests/`](tests/) | Offline unit, regression, invariant, and published-artifact consistency suite (36 tests) |
+| [`tests/`](tests/) | Offline unit, regression, invariant, and published-artifact consistency suite (37 tests) |
 
 ## Quickstart & CLI Reference
 
@@ -156,7 +156,7 @@ uv sync
 bash scripts/verify.sh
 ```
 
-`scripts/verify.sh` runs Ruff linting, shell syntax validation, notebook JSON validation, the **36-test** offline `pytest` suite (including exact reproduction of `results/split.json` and `results/validation_{2022,2023}.csv`, 4-tile lattice partition checks, Chan float64 stability checks, geodesic area verification, and econometric diagnostic identities), a privacy/path/secret scan, and a relative markdown link check.
+`scripts/verify.sh` runs Ruff linting, shell syntax validation, notebook JSON validation, the **37-test** offline `pytest` suite (including exact reproduction of `results/split.json` and `results/validation_{2022,2023}.csv`, 4-tile lattice partition checks, Chan float64 stability checks, geodesic area verification, and econometric diagnostic identities), a privacy/path/secret scan, and a relative markdown link check.
 
 ### 2. Reproduce Econometric Validation Diagnostics Locally
 
@@ -190,10 +190,11 @@ To smoke-test end-to-end on the first `N` tiles before launching a full run, pas
 
 ```bash
 uv run python -m ricemap tiles --labels-path labels_raw/Boro_BGD_2017_V1.tif --out work/tiles.json
-uv run python -m ricemap s1-query --tile 89.4_24.2 --year 2022
-uv run python -m ricemap composite --tile 89.4_24.2 --year 2022 --out-dir work/composites
+uv run python -m ricemap s1-query --tile 89.4_24.2 --year 2017
+uv run python -m ricemap composite --tile 89.4_24.2 --year 2017 --out-dir work/composites
 uv run python -m ricemap labels --tile 89.4_24.2 --labels-dir labels_raw --out-dir work/labels
 uv run python -m ricemap train --train-tiles 89.4_24.2 --model-type cnn --out work/models/cnn.pt
+uv run python -m ricemap composite --tile 89.4_24.2 --year 2022 --out-dir work/composites
 uv run python -m ricemap infer --model work/models/cnn.pt --comp-npz work/composites/89.4_24.2_2022_timeseries.npz
 uv run python -m ricemap aggregate --pred-tifs work/predictions/*_2022_rice_20m.tif --level ADM2 --year 2022 --out-csv work/district_area_2022.csv
 ```
@@ -211,5 +212,5 @@ uv run python -m ricemap aggregate --pred-tifs work/predictions/*_2022_rice_20m.
 - **2017 Seasonal Rice Labels:** Singha, M., Dong, J., Zhang, G., & Xiao, X. (2019). High resolution paddy rice maps in cloud-prone Bangladesh and Northeast India using Sentinel-1 data. *Scientific Data*, 6, 26. `doi:10.1038/s41597-019-0036-3`. Rasters: `doi:10.6084/m9.figshare.7873157.v1` (CC BY 4.0).
 - **Administrative Boundaries:** geoBoundaries `gbOpen` BGD ADM2 and ADM3 (Creative Commons Attribution 3.0 Intergovernmental Organisations, CC BY 3.0 IGO).
 - **Official District Statistics:** Bangladesh Bureau of Statistics, *Yearbook of Agricultural Statistics 2023* (`sha256: 5ccf7615ce397b2d1f768146b022795001793e7ec2b3664dad55de9c2ebee1aa`), extracted to [`data/bbs/district_rice_area.csv`](data/bbs/district_rice_area.csv) and audited in [`data/bbs/CHECKS.md`](data/bbs/CHECKS.md).
-- **Macro-Agricultural Context (checked `2026-12-25`):** Ministry of Food (live foodgrain stock & DAM market price portals, `mofood.gov.bd`), Bangladesh Bureau of Statistics (November 2026 CPI/WRI, FY2024-25 Final & FY2025-26 Provisional GDP, `bbs.gov.bd`), Bangladesh Energy Regulatory Commission (Order Nos. 2026/22 & 2025/20, `berc.org.bd`), and Petrobangla Daily Gas Report (`2026-12-24`, `petrobangla.org.bd`).
+- **Macro-Agricultural Context (checked `2026-12-25`):** Bangladesh Bureau of Statistics (FY 2025-26 signed Final Aus/Aman/Boro releases, *Yearbook of Agricultural Statistics 2025*, November 2026 CPI/WRI, FY 2024-25 Final & FY 2025-26 Provisional GDP, `bbs.gov.bd`), Department of Agricultural Extension (FY 2026-27 Rabi targets, `dae.gov.bd`), Food Planning and Monitoring Unit (*Bangladesh Food Situation Report* Vol. 145, `fpmu.gov.bd`), Ministry of Food (live foodgrain stock & DAM market price portals, `mofood.gov.bd`), USDA FAS PSD (`apps.fas.usda.gov`, Dec 10, 2026 WASDE), World Bank Commodity Markets Pink Sheet (Nov 2026, released `2026-12-02`) & WDI (`worldbank.org`, `2026-12-16` release), Bangladesh Energy Regulatory Commission (Order Nos. 2026/22, Review Order 2026/01 & 2025/20, `berc.org.bd`), and Petrobangla Daily Gas Report (`2026-12-24`, `petrobangla.org.bd`).
 - **Code License:** [MIT](LICENSE) (Copyright © 2026 Md Deluair Hossen).

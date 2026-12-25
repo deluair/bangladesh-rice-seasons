@@ -13,7 +13,7 @@ import rasterio
 from rasterio.transform import from_bounds
 
 from ricemap.composite import NUM_BINS, assign_items_to_bins, compute_bin_median, interpolate_temporal_gaps
-from ricemap.s1 import fetch_s1_band_20m, linear_power_to_db
+from ricemap.s1 import fetch_s1_band_20m, item_utc_datetime, linear_power_to_db
 from ricemap.tiles import get_tile_by_id
 
 
@@ -51,6 +51,34 @@ def test_assign_items_to_bins_partitions_360_days_and_handles_naive_datetimes() 
     # Day 363 (Dec 30) lies outside the 30 x 12 = 360-day grid; None datetime skipped
     total_binned = sum(len(v) for v in binned.values())
     assert total_binned == 4
+
+
+def test_assign_items_to_bins_handles_stac_properties_start_datetime_and_bad_iso() -> None:
+    """STAC range items (datetime=None with properties.start_datetime) must bin consistently with query_s1_scenes."""
+    range_item = SimpleNamespace(
+        id="range_bin1",
+        datetime=None,
+        properties={"start_datetime": "2022-01-13T00:15:00Z"},
+    )
+    prop_dt_item = SimpleNamespace(
+        id="prop_bin0",
+        datetime=None,
+        properties={"datetime": "2022-01-05T12:00:00+00:00"},
+    )
+    bad_iso_item = SimpleNamespace(
+        id="bad_iso",
+        datetime=None,
+        properties={"start_datetime": "not-a-timestamp"},
+    )
+
+    assert item_utc_datetime(range_item) == datetime(2022, 1, 13, 0, 15, tzinfo=timezone.utc)
+    assert item_utc_datetime(prop_dt_item) == datetime(2022, 1, 5, 12, 0, tzinfo=timezone.utc)
+    assert item_utc_datetime(bad_iso_item) is None
+
+    binned = assign_items_to_bins([range_item, prop_dt_item, bad_iso_item], 2022)
+    assert [it.id for it in binned[0]] == ["prop_bin0"]
+    assert [it.id for it in binned[1]] == ["range_bin1"]
+    assert sum(len(v) for v in binned.values()) == 2
 
 
 def test_compute_bin_median_has_no_runtime_warning_on_all_nan() -> None:

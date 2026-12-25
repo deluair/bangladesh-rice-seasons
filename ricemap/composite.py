@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from ricemap.s1 import fetch_s1_band_20m, query_s1_scenes
+from ricemap.s1 import fetch_s1_band_20m, item_utc_datetime, query_s1_scenes
 from ricemap.tiles import Tile
 
 NUM_BINS = 30
@@ -29,10 +29,9 @@ def assign_items_to_bins(items: list[Any], year: int) -> dict[int, list[Any]]:
     start_dt = datetime(year, 1, 1, tzinfo=timezone.utc)
     binned: dict[int, list[Any]] = {b: [] for b in range(NUM_BINS)}
     for it in items:
-        dt = getattr(it, "datetime", None)
-        if dt is None:
+        dt_utc = item_utc_datetime(it)
+        if dt_utc is None:
             continue
-        dt_utc = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
         days = (dt_utc - start_dt).total_seconds() / 86400.0
         b = int(days // BIN_DAYS)
         if 0 <= b < NUM_BINS:

@@ -26,14 +26,17 @@ STAC_API_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 COLLECTION_ID = "sentinel-1-rtc"
 
 
-def _item_utc_datetime(item: Any) -> datetime | None:
+def item_utc_datetime(item: Any) -> datetime | None:
     """Extract a timezone-aware UTC datetime from a STAC item, if available."""
     dt = getattr(item, "datetime", None)
     if dt is None:
         props = getattr(item, "properties", None) or {}
         raw = props.get("start_datetime") or props.get("datetime")
         if isinstance(raw, str):
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                return None
     if dt is None:
         return None
     if dt.tzinfo is None:
@@ -58,9 +61,9 @@ def query_s1_scenes(
         bbox=bbox,
         datetime=datetime_range,
     )
-    items = [it for it in search.items() if _item_utc_datetime(it) is not None]
+    items = [it for it in search.items() if item_utc_datetime(it) is not None]
     # Sort chronologically in UTC
-    items.sort(key=lambda it: _item_utc_datetime(it))
+    items.sort(key=lambda it: item_utc_datetime(it))
     return items
 
 
