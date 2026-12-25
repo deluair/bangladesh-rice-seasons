@@ -118,11 +118,15 @@ def aggregate_rice_area_by_admin(
     # Prepare features and reproject geometries to EPSG:32646
     admin_units = []
     for feat in gj["features"]:
-        props = feat["properties"]
-        geom_wgs = shape(feat["geometry"])
-        geom_utm = transform(wgs84_to_utm, geom_wgs)
-        if not geom_utm.is_valid:
-            geom_utm = make_valid(geom_utm)
+        props = feat.get("properties") or {}
+        raw_geom = feat.get("geometry")
+        if raw_geom is None:
+            geom_utm = box(0.0, 0.0, 0.0, 0.0).intersection(box(1.0, 1.0, 2.0, 2.0))
+        else:
+            geom_wgs = shape(raw_geom)
+            geom_utm = transform(wgs84_to_utm, geom_wgs)
+            if not geom_utm.is_valid:
+                geom_utm = make_valid(geom_utm)
         admin_units.append({
             "shapeID": props.get("shapeID", ""),
             "shapeName": props.get("shapeName", ""),
@@ -155,7 +159,9 @@ def aggregate_rice_area_by_admin(
         seen_tile_ids.add(tile_id)
 
         with rasterio.open(tif_p) as src:
-            if src.crs is not None and src.crs != expected_crs:
+            if src.dtypes[0] != "uint8":
+                raise ValueError(f"Expected uint8 bitmask raster in {tif_p}, got {src.dtypes[0]}")
+            if src.crs is None or src.crs != expected_crs:
                 raise ValueError(f"Expected prediction raster CRS {TARGET_CRS}, got {src.crs} in {tif_p}")
             data = src.read(1)
             t_bounds = src.bounds
@@ -190,12 +196,12 @@ def aggregate_rice_area_by_admin(
             # Find overlapping admin units
             for u in admin_units:
                 geom_utm = u["geometry_utm"]
-                if not tile_box.intersects(geom_utm):
+                if geom_utm.is_empty or not tile_box.intersects(geom_utm):
                     continue
 
-                # Clip geometry to tile box
+                # Clip geometry to tile box; skip zero-area boundary grazes (Points/LineStrings)
                 clipped_geom = geom_utm.intersection(tile_box)
-                if clipped_geom.is_empty:
+                if clipped_geom.is_empty or clipped_geom.area == 0.0:
                     continue
 
                 # Rasterize polygon into tile grid (pixel-centre inclusion prevents boundary double-counting)

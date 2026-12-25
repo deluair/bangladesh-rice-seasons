@@ -352,3 +352,60 @@ def test_model_and_infer_adversarial_nan_inf_guards_and_cli_leakage(tmp_path: Pa
     # CLI train subcommand rejects train/val spatial tile overlap
     with pytest.raises(ValueError, match="Spatial leakage"):
         cli_main(["train", "--train-tiles", "89.4_24.2,89.6_24.2", "--val-tiles", "89.6_24.2"])
+
+
+def test_train_model_batchnorm_singleton_tail_labels_and_load_checkpoint_guards(tmp_path: Path) -> None:
+    """BatchNorm CNN handles n % batch_size == 1 cleanly; invalid labels/val shapes/corrupt ckpts are rejected."""
+    rng = np.random.default_rng(2026)
+    # 65 samples with batch_size=64 leaves a 1-sample tail batch that previously crashed BatchNorm1d
+    x_tail = rng.normal(0.0, 1.0, size=(65, 30, 2)).astype(np.float32)
+    y_tail = rng.integers(0, 2, size=(65, 3)).astype(np.uint8)
+    cnn = TemporalRiceCNN()
+    res = train_model(
+        cnn,
+        x_tail,
+        y_tail,
+        epochs=2,
+        batch_size=64,
+        samples_per_epoch=None,
+        device=torch.device("cpu"),
+        seed=7,
+    )
+    assert len(res["history"]) == 2
+    assert all(np.isfinite(h["loss"]) for h in res["history"])
+
+    # BatchNorm models require >=2 samples and batch_size >= 2
+    with pytest.raises(ValueError, match="BatchNorm models require"):
+        train_model(TemporalRiceCNN(), x_tail[:1], y_tail[:1], epochs=1, batch_size=4, device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="BatchNorm models require"):
+        train_model(TemporalRiceCNN(), x_tail[:4], y_tail[:4], epochs=1, batch_size=1, device=torch.device("cpu"))
+
+    # Invalid label values/ranks and mismatched validation shapes fail fast
+    bad_y = y_tail[:8].astype(np.float32)
+    bad_y[0, 0] = 2.0
+    with pytest.raises(ValueError, match=r"finite and in \[0, 1\]"):
+        train_model(BaselineLogisticRegression(), x_tail[:8], bad_y, epochs=1, device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="must match train_data"):
+        train_model(
+            BaselineLogisticRegression(),
+            x_tail[:8],
+            y_tail[:8],
+            val_data=np.zeros((4, 15, 2), dtype=np.float32),
+            val_labels=y_tail[:4],
+            epochs=1,
+            device=torch.device("cpu"),
+        )
+
+    # load_checkpoint rejects corrupted checkpoint with zero stds or NaN means
+    bad_ckpt = tmp_path / "corrupt_stats.pt"
+    torch.save(
+        {
+            "state_dict": BaselineLogisticRegression().state_dict(),
+            "model_type": "logistic_regression",
+            "ch_means": np.zeros((1, 1, 2), dtype=np.float32),
+            "ch_stds": np.array([[[0.0, 1.0]]], dtype=np.float32),
+        },
+        bad_ckpt,
+    )
+    with pytest.raises(ValueError, match="strictly positive"):
+        load_checkpoint(bad_ckpt, device=torch.device("cpu"))

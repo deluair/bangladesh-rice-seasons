@@ -139,6 +139,27 @@ def load_bbs_season_totals(bbs_csv_path: str | Path) -> pd.DataFrame:
     return totals[["season", "year", "district", "area_ha"]].reset_index(drop=True)
 
 
+def _coerce_bool_series(series: pd.Series) -> np.ndarray:
+    """Safely convert booleans, integers, or 'true'/'false' strings to a boolean mask."""
+    if pd.api.types.is_bool_dtype(series):
+        return series.to_numpy(dtype=bool)
+    out = np.zeros(len(series), dtype=bool)
+    for idx, val in enumerate(series):
+        if isinstance(val, (bool, np.bool_)):
+            out[idx] = bool(val)
+        elif isinstance(val, (int, float, np.integer, np.floating)):
+            out[idx] = bool(val) if np.isfinite(val) else False
+        elif isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in ("true", "1", "yes"):
+                out[idx] = True
+            elif norm in ("false", "0", "no", ""):
+                out[idx] = False
+            else:
+                raise ValueError(f"Cannot parse validatable flag {val!r} as boolean")
+    return out
+
+
 def validate_district_predictions(
     pred_district_csv: str | Path,
     bbs_csv_path: str | Path,
@@ -151,7 +172,20 @@ def validate_district_predictions(
     Applies the Bangladesh July-June BBS crop calendar dynamically against all
     (season, bbs_year) combinations available in bbs_csv_path.
     """
+    # Validate calendar_year up front even if active_pred is empty
+    calendar_to_bbs_crop_year(calendar_year, SEASONS[0])
+
     df_pred = pd.read_csv(pred_district_csv)
+    required_pred_cols = {
+        "unit_name",
+        "pixel_count_total",
+        "aus_area_ha",
+        "aman_area_ha",
+        "boro_area_ha",
+    }
+    missing_pred = sorted(required_pred_cols - set(df_pred.columns))
+    if missing_pred:
+        raise ValueError(f"Prediction CSV missing required columns: {missing_pred}")
     df_bbs = load_bbs_season_totals(bbs_csv_path)
 
     # Export name map
@@ -195,8 +229,13 @@ def validate_district_predictions(
                 note = f"Crop year {bbs_year} not in BBS table (available: {span})"
 
             bbs_val = bbs_lookup.get((b_name, season, bbs_year)) if validatable else None
-            diff_ha = round(pred_ha - bbs_val, 2) if bbs_val is not None else None
-            ratio = round(pred_ha / bbs_val, 4) if (bbs_val is not None and bbs_val > 0) else None
+            pred_finite = pred_ha is not None and np.isfinite(float(pred_ha))
+            diff_ha = round(float(pred_ha) - bbs_val, 2) if (bbs_val is not None and pred_finite) else None
+            ratio = (
+                round(float(pred_ha) / bbs_val, 4)
+                if (bbs_val is not None and bbs_val > 0 and pred_finite)
+                else None
+            )
 
             results.append({
                 "calendar_year": calendar_year,
@@ -277,9 +316,13 @@ def summarize_validation(df_val: pd.DataFrame) -> pd.DataFrame:
     p_num = pd.to_numeric(df_val["predicted_area_ha"], errors="coerce")
     b_num = pd.to_numeric(df_val["bbs_area_ha"], errors="coerce")
     finite_pair = np.isfinite(p_num.to_numpy(dtype=np.float64)) & np.isfinite(b_num.to_numpy(dtype=np.float64))
-    valid = df_val[df_val["validatable"].astype(bool) & finite_pair].copy()
-    if valid.empty:
+    is_validatable = _coerce_bool_series(df_val["validatable"])
+    keep = is_validatable & finite_pair
+    if not np.any(keep):
         return pd.DataFrame(columns=summary_cols)
+    valid = df_val.loc[keep].copy()
+    valid["predicted_area_ha"] = p_num.loc[keep].to_numpy(dtype=np.float64)
+    valid["bbs_area_ha"] = b_num.loc[keep].to_numpy(dtype=np.float64)
 
     rows = []
     for (cal_yr, season, bbs_yr), grp in valid.groupby(["calendar_year", "season", "bbs_year"], sort=False):

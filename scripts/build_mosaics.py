@@ -15,6 +15,7 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
 import rasterio
 from rasterio.enums import Resampling
 from rasterio.merge import merge
@@ -38,6 +39,8 @@ def build_year_mosaic(pred_tifs: Sequence[str | Path], out_path: str | Path) -> 
         seen_tids: set[str] = set()
         mosaic_crs = None
         for idx, tif in enumerate(tif_paths):
+            if not tif.exists():
+                raise FileNotFoundError(f"Prediction file not found: {tif}")
             tid = extract_tile_id_from_filename(tif)
             if tid in seen_tids:
                 raise ValueError(f"Duplicate tile_id {tid!r} in pred_tifs (would overlap in mosaic)")
@@ -51,9 +54,17 @@ def build_year_mosaic(pred_tifs: Sequence[str | Path], out_path: str | Path) -> 
                     raise ValueError(f"CRS mismatch in {tif}: {s.crs} != {mosaic_crs}")
                 crs_str = str(s.crs) if s.crs is not None else TARGET_CRS
                 arr_tile = s.read(1)
+                own = own_cell_mask(tid, s.transform, s.shape, crs=crs_str)
+                valid_owned = own if s.nodata is None else (own & (arr_tile != s.nodata))
+                if np.any(arr_tile[valid_owned] > 7):
+                    bad_vals = sorted(int(v) for v in np.unique(arr_tile[valid_owned & (arr_tile > 7)]))
+                    raise ValueError(
+                        f"Unexpected non-nodata bitmask values {bad_vals} (> 7) in {tif}; "
+                        "expected 0..7 or declared raster nodata"
+                    )
                 if s.nodata is not None and s.nodata != 255:
                     arr_tile[arr_tile == s.nodata] = 255
-                arr_tile[~own_cell_mask(tid, s.transform, s.shape, crs=crs_str)] = 255
+                arr_tile[~own] = 255
                 prof = s.profile | {"nodata": 255}
                 if not prof.get("tiled", False):
                     prof.pop("blockxsize", None)

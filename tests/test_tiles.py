@@ -247,3 +247,42 @@ def test_tiles_adversarial_missing_label_negative_zero_and_filename_extensions(t
         nonfinite.get_utm_grid()
     with pytest.raises(ValueError, match="finite and positive"):
         get_tile_by_id("89.4_24.2").get_utm_grid(res=True)  # type: ignore[arg-type]
+
+
+def test_generate_national_grid_and_s1_reject_or_skip_missing_crs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CRS-less label raster raises ValueError in generate_national_grid; CRS-less S1 skips without retrying."""
+    from types import SimpleNamespace
+
+    from ricemap.s1 import fetch_s1_band_20m
+
+    nocrs_tif = tmp_path / "nocrs.tif"
+    with rasterio.open(
+        nocrs_tif,
+        "w",
+        driver="GTiff",
+        height=10,
+        width=10,
+        count=1,
+        dtype="float32",
+        crs=None,
+        transform=from_bounds(89.4, 24.2, 89.6, 24.4, 10, 10),
+    ) as dst:
+        dst.write(np.full((10, 10), 0.1, dtype=np.float32), 1)
+
+    with pytest.raises(ValueError, match="no CRS"):
+        generate_national_grid(boro_label_path=nocrs_tif)
+
+    tile = get_tile_by_id("89.4_24.2")
+    grid = tile.get_utm_grid(res=1000.0)
+    fake_item = SimpleNamespace(id="S1_NOCRS", assets={"vv": SimpleNamespace(href=str(nocrs_tif))})
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("ricemap.s1.pc.sign", lambda it: it)
+    monkeypatch.setattr("ricemap.s1.time.sleep", lambda s: sleep_calls.append(s))
+
+    res = fetch_s1_band_20m(
+        fake_item, "vv", grid["crs"], grid["transform"], grid["width"], grid["height"], tile.bbox, max_retries=3
+    )
+    assert res is None
+    assert sleep_calls == []

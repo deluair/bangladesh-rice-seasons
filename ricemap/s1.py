@@ -147,6 +147,8 @@ def fetch_s1_band_20m(
                 GDAL_HTTP_TIMEOUT="30",
                 GDAL_HTTP_MAX_RETRY="3",
             ), rasterio.open(url) as src:
+                if src.crs is None:
+                    return None
                 src_bounds = transform_bounds("EPSG:4326", src.crs, min_lon, min_lat, max_lon, max_lat)
                 src_win = win_from_bounds(*src_bounds, src.transform)
                 try:

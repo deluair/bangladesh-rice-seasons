@@ -475,3 +475,181 @@ def test_published_validation_econometric_inequalities() -> None:
         assert row.r2 <= row.pearson_r**2 + 1e-4
         assert row.total_diff_ha == pytest.approx(row.mapped_total_ha - row.bbs_total_ha, abs=0.05)
         assert row.pct_bias == pytest.approx((row.map_to_bbs_ratio - 1.0) * 100.0, abs=0.05)
+
+
+def test_aggregate_rejects_non_uint8_missing_crs_and_handles_null_or_grazing_geoms(tmp_path: Path) -> None:
+    """Reject int16 negative bitmasks and CRS-less rasters; handle null GeoJSON and edge-grazing polygons safely."""
+    cache_dir = tmp_path / "gb_edge"
+    cache_dir.mkdir()
+    tile = get_tile_by_id("89.4_24.2")
+    grid = tile.get_utm_grid(res=1000.0)
+
+    # 1. int16 raster filled with -1 would silently count as triple-cropped if uint8 dtype check were missing
+    _write_cached_admin_geojson(cache_dir, "ADM2")
+    neg_int16_tif = tmp_path / "89.4_24.2_2022_rice_20m.tif"
+    with rasterio.open(
+        neg_int16_tif,
+        "w",
+        driver="GTiff",
+        height=grid["height"],
+        width=grid["width"],
+        count=1,
+        dtype="int16",
+        crs=grid["crs"],
+        transform=grid["transform"],
+    ) as dst:
+        dst.write(np.full((grid["height"], grid["width"]), -1, dtype=np.int16), 1)
+    with pytest.raises(ValueError, match="Expected uint8"):
+        aggregate_rice_area_by_admin([neg_int16_tif], admin_level="ADM2", year=2022, cache_dir=cache_dir)
+
+    # 2. CRS-less uint8 raster must raise ValueError instead of assuming EPSG:32646
+    nocrs_tif = tmp_path / "89.6_24.2_2022_rice_20m.tif"
+    with rasterio.open(
+        nocrs_tif,
+        "w",
+        driver="GTiff",
+        height=grid["height"],
+        width=grid["width"],
+        count=1,
+        dtype="uint8",
+        crs=None,
+        transform=grid["transform"],
+    ) as dst:
+        dst.write(np.zeros((grid["height"], grid["width"]), dtype=np.uint8), 1)
+    with pytest.raises(ValueError, match="Expected prediction raster CRS"):
+        aggregate_rice_area_by_admin([nocrs_tif], admin_level="ADM2", year=2022, cache_dir=cache_dir)
+
+    # 3. Null GeoJSON geometry and a polygon grazing only the tile's western boundary (zero-area intersection)
+    from pyproj import Transformer
+
+    to_wgs = Transformer.from_crs(grid["crs"], "EPSG:4326", always_xy=True)
+    # Build a polygon strictly west of the tile's UTM minx that shares only the vertical edge x = minx
+    west_x = grid["minx"] - 5000.0
+    p_sw = to_wgs.transform(west_x, grid["miny"])
+    p_se = to_wgs.transform(grid["minx"], grid["miny"])
+    p_ne = to_wgs.transform(grid["minx"], grid["maxy"])
+    p_nw = to_wgs.transform(west_x, grid["maxy"])
+
+    edge_cache = tmp_path / "gb_null_graze"
+    edge_cache.mkdir()
+    gj_edge = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"shapeID": "NULL_GEOM", "shapeName": "NullUnit"},
+                "geometry": None,
+            },
+            {
+                "type": "Feature",
+                "properties": {"shapeID": "GRAZE_EDGE", "shapeName": "GrazeUnit"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[list(p_sw), list(p_se), list(p_ne), list(p_nw), list(p_sw)]],
+                },
+            },
+        ],
+    }
+    (edge_cache / "BGD_ADM2.geojson").write_text(json.dumps(gj_edge))
+    (edge_cache / "BGD_ADM2_meta.json").write_text(json.dumps({"boundaryLicense": "CC BY 3.0 IGO"}))
+    ok_tif = _write_synthetic_prediction_tif(
+        tmp_path / "89.4_24.2_2022_ok.tif", "89.4_24.2", bitmask_val=7, res=1000.0
+    )
+    df_edge = aggregate_rice_area_by_admin([ok_tif], admin_level="ADM2", year=2022, cache_dir=edge_cache)
+    assert len(df_edge) == 2
+    assert (df_edge["pixel_count_total"] == 0).all()
+
+
+def test_build_mosaics_rejects_undeclared_bitmask_and_missing_file(tmp_path: Path) -> None:
+    """build_year_mosaic must reject undeclared values > 7 inside own_cell_mask and missing input files."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import build_mosaics
+
+    bad_tif = _write_synthetic_prediction_tif(
+        tmp_path / "89.4_24.2_2022_rice_20m.tif", "89.4_24.2", bitmask_val=42, nodata=None, res=1000.0
+    )
+    with pytest.raises(ValueError, match="Unexpected non-nodata bitmask"):
+        build_mosaics.build_year_mosaic([bad_tif], tmp_path / "out.tif")
+
+    with pytest.raises(FileNotFoundError, match="not found"):
+        build_mosaics.build_year_mosaic([tmp_path / "89.4_24.2_missing.tif"], tmp_path / "out2.tif")
+
+
+def test_validate_string_validatable_flags_missing_pred_cols_and_empty_bad_year(tmp_path: Path) -> None:
+    """String 'False' in validatable must exclude rows; missing pred cols and bad year on empty pred must fail fast."""
+    # 1. String 'False' / '0' in validatable must NEVER be treated as True via .astype(bool)
+    mixed_df = pd.DataFrame([
+        {
+            "calendar_year": 2022,
+            "season": "Boro",
+            "bbs_year": "2021-22",
+            "validatable": "True",
+            "predicted_area_ha": "100.0",
+            "bbs_area_ha": "100.0",
+        },
+        {
+            "calendar_year": 2022,
+            "season": "Boro",
+            "bbs_year": "2021-22",
+            "validatable": "True",
+            "predicted_area_ha": "300.0",
+            "bbs_area_ha": "300.0",
+        },
+        {
+            "calendar_year": 2022,
+            "season": "Boro",
+            "bbs_year": "2021-22",
+            "validatable": "False",
+            "predicted_area_ha": "999999.0",
+            "bbs_area_ha": "1.0",
+        },
+        {
+            "calendar_year": 2022,
+            "season": "Boro",
+            "bbs_year": "2021-22",
+            "validatable": "0",
+            "predicted_area_ha": "888888.0",
+            "bbs_area_ha": "1.0",
+        },
+    ])
+    summary = summarize_validation(mixed_df)
+    assert len(summary) == 1
+    row = summary.iloc[0]
+    assert row["n_districts"] == 2
+    assert row["mapped_total_ha"] == 400.0
+    assert row["bbs_total_ha"] == 400.0
+    assert row["r2"] == 1.0
+
+    # 2. Missing required prediction columns and invalid calendar_year on empty active predictions raise ValueError
+    bbs_csv = tmp_path / "bbs.csv"
+    pd.DataFrame([
+        {"season": "Boro", "year": "2021-22", "district": "Dhaka", "area_ha": 100.0, "table_title": "Total Boro"}
+    ]).to_csv(bbs_csv, index=False)
+
+    bad_pred = tmp_path / "missing_col.csv"
+    pd.DataFrame([{"unit_name": "Dhaka", "pixel_count_total": 10, "boro_area_ha": 100.0}]).to_csv(bad_pred, index=False)
+    with pytest.raises(ValueError, match="missing required columns"):
+        validate_district_predictions(bad_pred, bbs_csv, calendar_year=2022)
+
+    empty_pred = tmp_path / "empty_pred.csv"
+    pd.DataFrame([
+        {"unit_name": "Dhaka", "pixel_count_total": 0, "aus_area_ha": 0.0, "aman_area_ha": 0.0, "boro_area_ha": 0.0}
+    ]).to_csv(empty_pred, index=False)
+    with pytest.raises(ValueError, match="calendar_year"):
+        validate_district_predictions(empty_pred, bbs_csv, calendar_year=1800)
+
+    # 3. NaN predicted area yields None diff_ha/ratio cleanly without raising
+    nan_pred = tmp_path / "nan_pred.csv"
+    pd.DataFrame([
+        {
+            "unit_name": "Dhaka",
+            "pixel_count_total": 100,
+            "aus_area_ha": np.nan,
+            "aman_area_ha": 10.0,
+            "boro_area_ha": np.nan,
+        }
+    ]).to_csv(nan_pred, index=False)
+    df_nan_val = validate_district_predictions(nan_pred, bbs_csv, calendar_year=2022)
+    boro_row = df_nan_val[df_nan_val["season"] == "Boro"].iloc[0]
+    assert pd.isna(boro_row["diff_ha"])
+    assert pd.isna(boro_row["pred_to_bbs_ratio"])

@@ -138,8 +138,10 @@ def generate_national_grid(
         if not boro_path.exists():
             raise FileNotFoundError(f"Boro label raster not found: {boro_path}")
         with rasterio.open(boro_path) as src:
+            if src.crs is None:
+                raise ValueError(f"Boro label raster has no CRS: {boro_path}")
             full_window = Window(0, 0, src.width, src.height)
-            needs_reproj = src.crs is not None and src.crs != rasterio.crs.CRS.from_epsg(4326)
+            needs_reproj = src.crs != rasterio.crs.CRS.from_epsg(4326)
             for lon in lon_bins:
                 for lat in lat_bins:
                     cell_bounds = (lon, lat, lon + GRID_RESOLUTION_DEG, lat + GRID_RESOLUTION_DEG)

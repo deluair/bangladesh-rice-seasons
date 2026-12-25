@@ -274,11 +274,13 @@ def train_model(
         raise ValueError("train_data must be non-empty")
     if train_data.ndim != 3:
         raise ValueError(f"train_data must be 3D [pixels, time, channels], got shape {train_data.shape}")
+    if train_labels.ndim != 2:
+        raise ValueError(f"train_labels must be 2D [pixels, seasons], got shape {train_labels.shape}")
     if len(train_data) != len(train_labels):
         raise ValueError(f"train_data ({len(train_data)}) and train_labels ({len(train_labels)}) length mismatch")
-    if epochs < 1:
+    if isinstance(epochs, bool) or epochs < 1:
         raise ValueError(f"epochs must be >= 1, got {epochs!r}")
-    if batch_size < 1:
+    if isinstance(batch_size, bool) or batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
     if isinstance(lr, bool) or not math.isfinite(lr) or lr <= 0:
         raise ValueError(f"lr must be finite and positive, got {lr!r}")
@@ -286,16 +288,37 @@ def train_model(
         raise ValueError(f"samples_per_epoch must be None or >= 1, got {samples_per_epoch!r}")
     if (val_data is None) != (val_labels is None):
         raise ValueError("val_data and val_labels must both be provided or both be None")
-    if val_data is not None and val_labels is not None and len(val_data) != len(val_labels):
-        raise ValueError(f"val_data ({len(val_data)}) and val_labels ({len(val_labels)}) length mismatch")
+    if val_data is not None and val_labels is not None:
+        if val_data.ndim != 3 or val_data.shape[1:] != train_data.shape[1:]:
+            raise ValueError(
+                f"val_data shape {val_data.shape} must match train_data time/channel dims {train_data.shape[1:]}"
+            )
+        if val_labels.ndim != 2 or val_labels.shape[1] != train_labels.shape[1]:
+            raise ValueError(
+                f"val_labels shape {val_labels.shape} must be 2D with {train_labels.shape[1]} season columns"
+            )
+        if len(val_data) != len(val_labels):
+            raise ValueError(f"val_data ({len(val_data)}) and val_labels ({len(val_labels)}) length mismatch")
 
     train_f32 = train_data.astype(np.float32, copy=False)
     if not np.isfinite(train_f32).all():
         raise ValueError("train_data contains non-finite values")
+    train_lbl_f32 = train_labels.astype(np.float32, copy=False)
+    if not np.isfinite(train_lbl_f32).all() or (train_lbl_f32 < 0.0).any() or (train_lbl_f32 > 1.0).any():
+        raise ValueError("train_labels must be finite and in [0, 1]")
     if val_data is not None and len(val_data) > 0:
         val_f32_check = val_data.astype(np.float32, copy=False)
         if not np.isfinite(val_f32_check).all():
             raise ValueError("val_data contains non-finite values")
+        val_lbl_check = val_labels.astype(np.float32, copy=False)
+        if not np.isfinite(val_lbl_check).all() or (val_lbl_check < 0.0).any() or (val_lbl_check > 1.0).any():
+            raise ValueError("val_labels must be finite and in [0, 1]")
+
+    has_batchnorm = any(isinstance(m, nn.modules.batchnorm._BatchNorm) for m in model.modules())
+    n_train = train_data.shape[0]
+    effective_n = min(n_train, samples_per_epoch) if samples_per_epoch else n_train
+    if has_batchnorm and (effective_n < 2 or batch_size < 2):
+        raise ValueError("BatchNorm models require at least 2 training samples and batch_size >= 2")
 
     if device is None:
         device = get_auto_device()
@@ -311,11 +334,9 @@ def train_model(
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-    n_train = train_data.shape[0]
-
     # Pre-transpose train data to (batch, 2, 30) in float32 for CPU/MPS/CUDA safety
     X_train_t = torch.from_numpy(np.ascontiguousarray(np.transpose(train_f32, (0, 2, 1))))
-    y_train_t = torch.from_numpy(np.ascontiguousarray(train_labels.astype(np.float32)))
+    y_train_t = torch.from_numpy(np.ascontiguousarray(train_lbl_f32))
 
     history: list[dict[str, float]] = []
 
@@ -323,6 +344,7 @@ def train_model(
     for ep in range(epochs):
         model.train()
         epoch_loss = 0.0
+        seen_samples = 0
 
         if samples_per_epoch and samples_per_epoch < n_train:
             perm = torch.randperm(n_train, generator=generator)[:samples_per_epoch]
@@ -333,6 +355,9 @@ def train_model(
 
         for i in range(0, n_sub, batch_size):
             idx = perm[i : i + batch_size]
+            # BatchNorm1d raises ValueError on a trailing 1-sample mini-batch during training
+            if has_batchnorm and len(idx) == 1:
+                continue
             bx = X_train_t[idx].to(device)
             by = y_train_t[idx].to(device)
 
@@ -342,8 +367,9 @@ def train_model(
             loss.backward()
             optimizer.step()
             epoch_loss += loss.item() * len(bx)
+            seen_samples += len(bx)
 
-        mean_loss = epoch_loss / n_sub
+        mean_loss = epoch_loss / seen_samples
         print(f"  Epoch {ep+1}/{epochs} - Train Loss: {mean_loss:.4f}")
         history.append({"epoch": ep + 1, "loss": mean_loss})
 
@@ -428,7 +454,12 @@ def load_checkpoint(
     else:
         raise ValueError(f"Unknown model type: {model_type}")
 
+    ch_means = payload["ch_means"]
+    ch_stds = payload["ch_stds"]
+    if not (np.isfinite(ch_means).all() and np.isfinite(ch_stds).all() and (ch_stds > 0).all()):
+        raise ValueError("Checkpoint normalization stats must have finite ch_means and strictly positive ch_stds")
+
     model.load_state_dict(payload["state_dict"])
     model.to(device)
     model.eval()
-    return model, payload["ch_means"], payload["ch_stds"], payload.get("extra_meta", {})
+    return model, ch_means, ch_stds, payload.get("extra_meta", {})
