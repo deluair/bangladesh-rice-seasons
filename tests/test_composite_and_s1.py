@@ -13,7 +13,7 @@ import rasterio
 from rasterio.transform import from_bounds
 
 from ricemap.composite import NUM_BINS, assign_items_to_bins, compute_bin_median, interpolate_temporal_gaps
-from ricemap.s1 import fetch_s1_band_20m, item_utc_datetime, linear_power_to_db
+from ricemap.s1 import fetch_s1_band_20m, item_utc_datetime, linear_power_to_db, query_s1_scenes
 from ricemap.tiles import get_tile_by_id
 
 
@@ -231,3 +231,114 @@ def test_fetch_s1_band_20m_disjoint_window_returns_none_without_retry(
     )
     assert res is None
     assert sleep_calls == [], "Disjoint window should return None immediately without retrying"
+
+
+def test_compute_bin_median_and_interpolation_inf_sanitization_and_invariants() -> None:
+    """Infinities never poison bin medians; interpolation stays within row convex hull and guards fallback_db."""
+    a1 = np.array([[np.inf, -10.0], [-np.inf, np.inf]], dtype=np.float32)
+    a2 = np.array([[-14.0, -12.0], [np.nan, -np.inf]], dtype=np.float32)
+    a1_orig = a1.copy()
+
+    med_multi = compute_bin_median([a1, a2])
+    assert med_multi[0, 0] == pytest.approx(-14.0)
+    assert med_multi[0, 1] == pytest.approx(-11.0)
+    assert np.isnan(med_multi[1, 0])
+    assert np.isnan(med_multi[1, 1])
+
+    med_single = compute_bin_median([a1])
+    assert np.isnan(med_single[0, 0])
+    assert med_single[0, 1] == pytest.approx(-10.0)
+    assert np.isnan(med_single[1, 0])
+    # Must not mutate caller buffer
+    np.testing.assert_array_equal(a1, a1_orig)
+
+    # Empty pixel array returns empty array with identical shape; non-finite fallback_db rejected
+    empty = np.empty((0, 30, 2), dtype=np.float32)
+    assert interpolate_temporal_gaps(empty).shape == (0, 30, 2)
+    with pytest.raises(ValueError, match="fallback_db must be finite"):
+        interpolate_temporal_gaps(empty, fallback_db=float("nan"))
+
+    # Convex-hull property: every interpolated entry lies inside [min(finite), max(finite)] for rows with >=1 valid
+    rng = np.random.default_rng(99)
+    series = rng.uniform(-30.0, -2.0, size=(50, 30, 2)).astype(np.float32)
+    series[rng.random(series.shape) < 0.4] = np.nan
+    series[:, 0, 0] = -15.0  # ensure at least one valid entry in channel 0
+    series[:, -1, 1] = -8.0  # ensure at least one valid entry in channel 1
+    filled = interpolate_temporal_gaps(series)
+    for c in range(2):
+        row_min = np.nanmin(series[:, :, c], axis=1, keepdims=True)
+        row_max = np.nanmax(series[:, :, c], axis=1, keepdims=True)
+        assert np.all(filled[:, :, c] >= row_min - 1e-5)
+        assert np.all(filled[:, :, c] <= row_max + 1e-5)
+
+
+def test_s1_datetime_variants_positive_nodata_and_sas_sign_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify STAC dict/offset/fallback timestamps, positive nodata masking, SAS sign retry, and bbox validation."""
+    # Offset timestamp: 2022-01-13 02:00+06:00 == 2022-01-12 20:00Z -> still bin 0 (day 11), NOT bin 1
+    bst_dict_item = {"id": "bst_item", "properties": {"datetime": "2022-01-13T02:00:00+06:00"}}
+    str_dt_item = SimpleNamespace(id="str_dt", datetime="2022-01-13T00:00:00z")
+    fallback_item = SimpleNamespace(
+        id="fallback",
+        datetime=None,
+        properties={"start_datetime": "invalid-ts", "datetime": "2022-01-25T06:00:00Z"},
+    )
+    assert item_utc_datetime(bst_dict_item) == datetime(2022, 1, 12, 20, 0, tzinfo=timezone.utc)
+    assert item_utc_datetime(str_dt_item) == datetime(2022, 1, 13, 0, 0, tzinfo=timezone.utc)
+    assert item_utc_datetime(fallback_item) == datetime(2022, 1, 25, 6, 0, tzinfo=timezone.utc)
+
+    binned = assign_items_to_bins([bst_dict_item, str_dt_item, fallback_item], 2022)
+    assert [it["id"] for it in binned[0]] == ["bst_item"]
+    assert [it.id for it in binned[1]] == ["str_dt"]
+    assert [it.id for it in binned[2]] == ["fallback"]
+
+    # Positive nodata (9999.0) must become NaN rather than +40 dB; transient pc.sign failure must retry and succeed
+    tile = get_tile_by_id("89.4_24.2")
+    grid = tile.get_utm_grid(res=1000.0)
+    tif_path = tmp_path / "s1_pos_nodata.tif"
+    arr = np.full((64, 64), 9999.0, dtype=np.float32)
+    arr[:, :32] = 0.1  # west half = -10 dB; east half = positive nodata sentinel 9999.0
+    tr = from_bounds(89.35, 24.15, 89.65, 24.45, 64, 64)
+    with rasterio.open(
+        tif_path,
+        "w",
+        driver="GTiff",
+        height=64,
+        width=64,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=tr,
+        nodata=9999.0,
+    ) as dst:
+        dst.write(arr, 1)
+
+    sign_attempts = {"n": 0}
+
+    def flaky_sign(it):
+        sign_attempts["n"] += 1
+        if sign_attempts["n"] == 1:
+            raise ConnectionError("transient 503 from Planetary Computer SAS endpoint")
+        return it
+
+    fake_item = SimpleNamespace(id="S1_FLAKY", assets={"vv": SimpleNamespace(href=str(tif_path))})
+    monkeypatch.setattr("ricemap.s1.pc.sign", flaky_sign)
+    monkeypatch.setattr("ricemap.s1.time.sleep", lambda _s: None)
+
+    out = fetch_s1_band_20m(
+        fake_item, "vv", grid["crs"], grid["transform"], grid["width"], grid["height"], tile.bbox, max_retries=2
+    )
+    assert sign_attempts["n"] == 2
+    assert out is not None
+    # East half must be NaN (never +40 dB from unmasked 9999.0 nodata)
+    east_interior = out[grid["height"] // 4 : 3 * grid["height"] // 4, 3 * grid["width"] // 4 : -2]
+    assert np.isnan(east_interior).all()
+    west_interior = out[grid["height"] // 4 : 3 * grid["height"] // 4, 2 : grid["width"] // 4]
+    assert np.nanmedian(west_interior) == pytest.approx(-10.0, abs=0.5)
+
+    # Invalid bbox / year rejected immediately before hitting network
+    with pytest.raises(ValueError, match="min < max"):
+        query_s1_scenes([90.0, 24.0, 89.0, 25.0], 2022)
+    with pytest.raises(ValueError, match="year must be"):
+        query_s1_scenes([89.0, 24.0, 90.0, 25.0], 1800)

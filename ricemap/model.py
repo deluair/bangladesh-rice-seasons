@@ -140,8 +140,12 @@ def compute_metrics(
     """Compute Precision, Recall, F1, IoU (Jaccard), and MCC per season."""
     if len(y_true) == 0:
         raise ValueError("y_true must contain at least one observation")
+    if y_true.ndim != 2:
+        raise ValueError(f"Expected 2D arrays [pixels, seasons], got shape {y_true.shape}")
     if y_true.shape != y_pred.shape:
         raise ValueError(f"y_true shape {y_true.shape} does not match y_pred shape {y_pred.shape}")
+    if y_true.shape[1] != len(season_names):
+        raise ValueError(f"Expected {len(season_names)} season columns, got {y_true.shape[1]}")
     metrics = {}
     for i, name in enumerate(season_names):
         yt = y_true[:, i].astype(bool)
@@ -176,8 +180,12 @@ def spatial_tile_split(
     seed: int = 42,
 ) -> dict[str, list[str]]:
     """Partition unique tiles into train, validation, and test sets by tile (never by pixel)."""
-    if min(train_ratio, val_ratio, test_ratio) < 0 or abs((train_ratio + val_ratio + test_ratio) - 1.0) >= 1e-5:
-        raise ValueError("train_ratio, val_ratio, and test_ratio must be non-negative and sum to 1.0")
+    if (
+        not all(math.isfinite(r) for r in (train_ratio, val_ratio, test_ratio))
+        or min(train_ratio, val_ratio, test_ratio) < 0
+        or abs((train_ratio + val_ratio + test_ratio) - 1.0) >= 1e-5
+    ):
+        raise ValueError("train_ratio, val_ratio, and test_ratio must be finite, non-negative, and sum to 1.0")
     if len(tile_ids) != len(set(tile_ids)):
         raise ValueError("tile_ids must not contain duplicates (duplicate tiles leak across splits)")
     rng = random.Random(seed)
@@ -264,12 +272,30 @@ def train_model(
     """Train a multi-season binary classification model."""
     if len(train_data) == 0:
         raise ValueError("train_data must be non-empty")
+    if train_data.ndim != 3:
+        raise ValueError(f"train_data must be 3D [pixels, time, channels], got shape {train_data.shape}")
     if len(train_data) != len(train_labels):
         raise ValueError(f"train_data ({len(train_data)}) and train_labels ({len(train_labels)}) length mismatch")
     if epochs < 1:
         raise ValueError(f"epochs must be >= 1, got {epochs!r}")
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
+    if isinstance(lr, bool) or not math.isfinite(lr) or lr <= 0:
+        raise ValueError(f"lr must be finite and positive, got {lr!r}")
+    if samples_per_epoch is not None and (isinstance(samples_per_epoch, bool) or samples_per_epoch < 1):
+        raise ValueError(f"samples_per_epoch must be None or >= 1, got {samples_per_epoch!r}")
+    if (val_data is None) != (val_labels is None):
+        raise ValueError("val_data and val_labels must both be provided or both be None")
+    if val_data is not None and val_labels is not None and len(val_data) != len(val_labels):
+        raise ValueError(f"val_data ({len(val_data)}) and val_labels ({len(val_labels)}) length mismatch")
+
+    train_f32 = train_data.astype(np.float32, copy=False)
+    if not np.isfinite(train_f32).all():
+        raise ValueError("train_data contains non-finite values")
+    if val_data is not None and len(val_data) > 0:
+        val_f32_check = val_data.astype(np.float32, copy=False)
+        if not np.isfinite(val_f32_check).all():
+            raise ValueError("val_data contains non-finite values")
 
     if device is None:
         device = get_auto_device()
@@ -288,7 +314,6 @@ def train_model(
     n_train = train_data.shape[0]
 
     # Pre-transpose train data to (batch, 2, 30) in float32 for CPU/MPS/CUDA safety
-    train_f32 = train_data.astype(np.float32, copy=False)
     X_train_t = torch.from_numpy(np.ascontiguousarray(np.transpose(train_f32, (0, 2, 1))))
     y_train_t = torch.from_numpy(np.ascontiguousarray(train_labels.astype(np.float32)))
 
@@ -350,6 +375,9 @@ def train_model(
     }
 
 
+VALID_MODEL_TYPES = ("cnn", "transformer", "logistic_regression", "baseline")
+
+
 def save_checkpoint(
     model: nn.Module,
     ch_means: np.ndarray,
@@ -358,6 +386,10 @@ def save_checkpoint(
     out_path: str | Path,
     extra_meta: dict[str, Any] | None = None,
 ) -> Path:
+    if model_type not in VALID_MODEL_TYPES:
+        raise ValueError(f"Unknown model type: {model_type!r}; expected one of {VALID_MODEL_TYPES}")
+    if not (np.isfinite(ch_means).all() and np.isfinite(ch_stds).all() and (ch_stds > 0).all()):
+        raise ValueError("ch_means must be finite and ch_stds must be finite and strictly positive")
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     payload = {

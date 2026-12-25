@@ -18,6 +18,7 @@ from ricemap.tiles import (
     GRID_RESOLUTION_DEG,
     TARGET_CRS,
     TARGET_RES_M,
+    Tile,
     extract_tile_id_from_filename,
     generate_national_grid,
     get_tile_by_id,
@@ -222,3 +223,27 @@ def test_utm_areal_scale_range_and_geodesic_accuracy_across_all_413_tiles() -> N
         geod_ha = abs(geod.geometry_area_perimeter(poly_wgs)[0]) / 10000.0
         utm_ha = shp_transform(to_utm, poly_wgs).area / 10000.0
         assert (utm_ha / s) == pytest.approx(geod_ha, rel=1e-4)
+
+
+def test_tiles_adversarial_missing_label_negative_zero_and_filename_extensions(tmp_path: Path) -> None:
+    """Missing label raster raises FileNotFoundError; negative-zero and compact filenames normalize cleanly."""
+    with pytest.raises(FileNotFoundError, match="not found"):
+        generate_national_grid(boro_label_path=tmp_path / "missing_Boro_BGD_2017_V1.tif")
+
+    # Small negative coordinates that round to 0.0 at 1 decimal must never emit '-0.0'
+    assert make_tile_id(-0.01, -0.04) == "0.0_0.0"
+
+    # Compact filenames without extra underscore metadata and bare tile IDs
+    assert extract_tile_id_from_filename("89.4_24.2.tif") == "89.4_24.2"
+    assert extract_tile_id_from_filename("tile_89.4_24.2.npz") == "89.4_24.2"
+    assert extract_tile_id_from_filename("89.4_24.2") == "89.4_24.2"
+
+    # Inverted / non-finite bounds and boolean resolution must raise ValueError
+    inverted = Tile(tile_id="89.4_24.2", min_lon=89.6, min_lat=24.2, max_lon=89.4, max_lat=24.4)
+    with pytest.raises(ValueError, match="min < max"):
+        inverted.get_utm_grid()
+    nonfinite = Tile(tile_id="89.4_24.2", min_lon=float("nan"), min_lat=24.2, max_lon=89.6, max_lat=24.4)
+    with pytest.raises(ValueError, match="finite"):
+        nonfinite.get_utm_grid()
+    with pytest.raises(ValueError, match="finite and positive"):
+        get_tile_by_id("89.4_24.2").get_utm_grid(res=True)  # type: ignore[arg-type]

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -45,8 +47,12 @@ class Tile:
         self, target_crs: str = TARGET_CRS, res: float = TARGET_RES_M
     ) -> dict[str, Any]:
         """Compute snapped UTM grid bounds, shape, and affine transform."""
-        if not math.isfinite(res) or res <= 0:
+        if isinstance(res, bool) or not math.isfinite(res) or res <= 0:
             raise ValueError(f"Resolution must be finite and positive, got {res!r}")
+        if not all(math.isfinite(v) for v in (self.min_lon, self.min_lat, self.max_lon, self.max_lat)):
+            raise ValueError(f"Tile bounds must be finite, got {self.bbox!r}")
+        if self.min_lon >= self.max_lon or self.min_lat >= self.max_lat:
+            raise ValueError(f"Tile bounds must satisfy min < max, got {self.bbox!r}")
         tb = transform_bounds("EPSG:4326", target_crs, self.min_lon, self.min_lat, self.max_lon, self.max_lat)
         minx = float(np.floor(tb[0] / res) * res)
         miny = float(np.floor(tb[1] / res) * res)
@@ -73,8 +79,8 @@ class Tile:
 def make_tile_id(min_lon: float, min_lat: float) -> str:
     if not (math.isfinite(min_lon) and math.isfinite(min_lat)):
         raise ValueError(f"Tile coordinates must be finite, got ({min_lon!r}, {min_lat!r})")
-    lon = 0.0 if abs(min_lon) < 1e-9 else float(min_lon)
-    lat = 0.0 if abs(min_lat) < 1e-9 else float(min_lat)
+    lon = 0.0 if round(float(min_lon), 1) == 0.0 else float(min_lon)
+    lat = 0.0 if round(float(min_lat), 1) == 0.0 else float(min_lat)
     return f"{lon:.1f}_{lat:.1f}"
 
 
@@ -100,12 +106,13 @@ def parse_tile_id(tile_id: str) -> tuple[float, float, float, float]:
 def extract_tile_id_from_filename(path: str | Path) -> str:
     """Extract canonical '<min_lon>_<min_lat>' tile_id from a tile-prefixed artifact filename.
 
-    Supports both '<lon>_<lat>_...' and 'tile_<lon>_<lat>_...'.
+    Supports '<lon>_<lat>_...', 'tile_<lon>_<lat>_...', '<lon>_<lat>.tif', and bare '<lon>_<lat>'.
     """
-    name = Path(path).name.removeprefix("tile_")
+    raw_name = Path(path).name
+    name = re.sub(r"\.[A-Za-z][A-Za-z0-9]*$", "", raw_name.removeprefix("tile_"))
     parts = name.split("_")
     if len(parts) < 2:
-        raise ValueError(f"Cannot extract tile_id from filename {Path(path).name!r}")
+        raise ValueError(f"Cannot extract tile_id from filename {raw_name!r}")
     candidate = f"{parts[0]}_{parts[1]}"
     min_lon, min_lat, _, _ = parse_tile_id(candidate)
     return make_tile_id(min_lon, min_lat)
@@ -126,8 +133,11 @@ def generate_national_grid(
 
     tiles: list[Tile] = []
 
-    if boro_label_path and Path(boro_label_path).exists():
-        with rasterio.open(boro_label_path) as src:
+    if boro_label_path is not None:
+        boro_path = Path(boro_label_path)
+        if not boro_path.exists():
+            raise FileNotFoundError(f"Boro label raster not found: {boro_path}")
+        with rasterio.open(boro_path) as src:
             full_window = Window(0, 0, src.width, src.height)
             needs_reproj = src.crs is not None and src.crs != rasterio.crs.CRS.from_epsg(4326)
             for lon in lon_bins:
@@ -190,8 +200,14 @@ def generate_national_grid(
     if out_json:
         out_p = Path(out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_p, "w") as f:
-            json.dump([asdict(t) for t in tiles], f, indent=2)
+        tmp_p = out_p.parent / f".{out_p.name}.{os.getpid()}.tmp"
+        try:
+            with open(tmp_p, "w", encoding="utf-8") as f:
+                json.dump([asdict(t) for t in tiles], f, indent=2)
+            os.replace(tmp_p, out_p)
+        finally:
+            if tmp_p.exists():
+                tmp_p.unlink()
 
     return tiles
 

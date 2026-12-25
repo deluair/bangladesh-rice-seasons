@@ -133,3 +133,54 @@ def test_extract_tile_labels_missing_file_raises(tmp_path: Path) -> None:
     tile = Tile(tile_id="89.4_24.2", min_lon=89.4, min_lat=24.2, max_lon=89.42, max_lat=24.22)
     with pytest.raises(FileNotFoundError, match=r"Aus_BGD_2017_V1\.tif"):
         extract_tile_labels(tile, tmp_path)
+
+
+def test_extract_tile_labels_uint8_untagged_nodata_and_missing_crs(tmp_path: Path) -> None:
+    """Regression: overhanging a uint8 raster with nodata=None must mark out-of-bounds invalid, not wrap -128."""
+    tile = Tile(tile_id="89.4_24.2", min_lon=89.40, min_lat=24.20, max_lon=89.42, max_lat=24.22)
+    labels_dir = tmp_path / "u8_labels"
+    labels_dir.mkdir()
+    se_bounds = (89.41, 24.20, 89.42, 24.21)
+
+    for season in SEASONS:
+        arr = np.full((40, 40), 100, dtype=np.uint8)
+        tr = from_bounds(*se_bounds, 40, 40)
+        with rasterio.open(
+            labels_dir / f"{season}_BGD_2017_V1.tif",
+            "w",
+            driver="GTiff",
+            height=40,
+            width=40,
+            count=1,
+            dtype="uint8",
+            crs="EPSG:4326",
+            transform=tr,
+            nodata=None,
+        ) as dst:
+            dst.write(arr, 1)
+
+    res = extract_tile_labels(tile, labels_dir)
+    grid = tile.get_utm_grid()
+    valid_2d = res["valid"].reshape((grid["height"], grid["width"]))
+    h, w = valid_2d.shape
+    assert valid_2d[: h // 3, : w // 3].sum() == 0
+    assert valid_2d[2 * h // 3 :, 2 * w // 3 :].mean() > 0.8
+
+    # Ungeoreferenced label raster (crs=None) raises explicit ValueError
+    nocrs_dir = tmp_path / "nocrs"
+    nocrs_dir.mkdir()
+    for season in SEASONS:
+        with rasterio.open(
+            nocrs_dir / f"{season}_BGD_2017_V1.tif",
+            "w",
+            driver="GTiff",
+            height=10,
+            width=10,
+            count=1,
+            dtype="int16",
+            crs=None,
+            transform=from_bounds(*se_bounds, 10, 10),
+        ) as dst:
+            dst.write(np.zeros((10, 10), dtype=np.int16), 1)
+    with pytest.raises(ValueError, match="no CRS"):
+        extract_tile_labels(tile, nocrs_dir)

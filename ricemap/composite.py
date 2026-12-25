@@ -8,6 +8,7 @@ to fill any missing acquisitions. Stored as compressed float16 npz arrays.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -32,22 +33,30 @@ def assign_items_to_bins(items: list[Any], year: int) -> dict[int, list[Any]]:
         dt_utc = item_utc_datetime(it)
         if dt_utc is None:
             continue
-        days = (dt_utc - start_dt).total_seconds() / 86400.0
-        b = int(days // BIN_DAYS)
+        b = (dt_utc - start_dt).days // BIN_DAYS
         if 0 <= b < NUM_BINS:
             binned[b].append(it)
     return binned
 
 
 def compute_bin_median(arrays: list[np.ndarray]) -> np.ndarray:
-    """Compute elementwise nanmedian without emitting All-NaN slice warnings."""
+    """Compute elementwise finite median without emitting All-NaN slice warnings.
+
+    Non-finite entries (NaN, +inf, -inf) are treated as missing so infinities cannot
+    contaminate medians.
+    """
     if not arrays:
         raise ValueError("arrays must contain at least one 2D array")
     if len(arrays) == 1:
-        return arrays[0].astype(np.float32, copy=False)
-    stack = np.stack(arrays, axis=0)
+        single = arrays[0].astype(np.float32, copy=True)
+        single[~np.isfinite(single)] = np.nan
+        return single
+    stack = np.stack([a.astype(np.float32, copy=False) for a in arrays], axis=0)
+    finite_mask = np.isfinite(stack)
+    if not finite_mask.all():
+        stack = np.where(finite_mask, stack, np.nan)
     out = np.full(stack.shape[1:], np.nan, dtype=np.float32)
-    valid = np.any(np.isfinite(stack), axis=0)
+    valid = np.any(finite_mask, axis=0)
     if np.any(valid):
         out[valid] = np.nanmedian(stack[:, valid], axis=0)
     return out
@@ -59,6 +68,8 @@ def interpolate_temporal_gaps(data_pixels: np.ndarray, fallback_db: float = -20.
     Equivalent to per-pixel ``np.interp`` (constant edge clamping at leading/trailing gaps)
     with ``fallback_db`` for rows where every time step in a channel is non-finite.
     """
+    if isinstance(fallback_db, bool) or not math.isfinite(fallback_db):
+        raise ValueError(f"fallback_db must be finite, got {fallback_db!r}")
     if data_pixels.ndim != 3:
         raise ValueError(f"Expected 3D array [pixels, time, channels], got shape {data_pixels.shape}")
     filled_data = data_pixels.copy()
@@ -132,9 +143,10 @@ def build_tile_timeseries(
 
     if out_npz.exists() and not force:
         try:
-            # Check if file is readable
+            # Check if file is readable and structurally complete
             with np.load(out_npz) as npz:
-                if "data" in npz and npz["data"].shape[1] == NUM_BINS:
+                required = {"data", "dst_crs", "dst_transform", "dst_shape", "metadata"}
+                if required.issubset(npz.files) and npz["data"].ndim == 3 and npz["data"].shape[1] == NUM_BINS:
                     print(f"Tile {tile.tile_id} {year} already exists at {out_npz}. Skipping.")
                     return out_npz
         except Exception:  # noqa: BLE001
@@ -228,8 +240,10 @@ def build_tile_timeseries(
     row_flat = row_grid.ravel()
     col_flat = col_grid.ravel()
 
-    # Cast to float16
+    # Cast to float16 and verify finiteness survives float16 range
     data_fp16 = filled_data.astype(np.float16)
+    if not np.isfinite(data_fp16).all():
+        raise RuntimeError(f"Float16 overflow/non-finite values in {tile.tile_id} {year} time series!")
 
     t_save0 = time.time()
     meta_dict = {

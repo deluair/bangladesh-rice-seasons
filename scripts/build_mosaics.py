@@ -9,6 +9,7 @@ so overlapping tile grids are not double counted. 255 = no data.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import tempfile
 from collections.abc import Sequence
@@ -34,10 +35,16 @@ def build_year_mosaic(pred_tifs: Sequence[str | Path], out_path: str | Path) -> 
     with tempfile.TemporaryDirectory(prefix="ricemap_mosaic_") as tmp_dir:
         tmp = Path(tmp_dir)
         srcs: list[Path] = []
+        seen_tids: set[str] = set()
         mosaic_crs = None
-        for tif in tif_paths:
+        for idx, tif in enumerate(tif_paths):
             tid = extract_tile_id_from_filename(tif)
+            if tid in seen_tids:
+                raise ValueError(f"Duplicate tile_id {tid!r} in pred_tifs (would overlap in mosaic)")
+            seen_tids.add(tid)
             with rasterio.open(tif) as s:
+                if s.dtypes[0] != "uint8":
+                    raise ValueError(f"Expected uint8 bitmask raster in {tif}, got {s.dtypes[0]}")
                 if mosaic_crs is None:
                     mosaic_crs = s.crs
                 elif s.crs != mosaic_crs:
@@ -51,14 +58,14 @@ def build_year_mosaic(pred_tifs: Sequence[str | Path], out_path: str | Path) -> 
                 if not prof.get("tiled", False):
                     prof.pop("blockxsize", None)
                     prof.pop("blockysize", None)
-            masked_tif = tmp / tif.name
+            masked_tif = tmp / f"{idx:04d}_{tif.name}"
             with rasterio.open(masked_tif, "w", **prof) as d:
                 d.write(arr_tile, 1)
             srcs.append(masked_tif)
 
         arr, tr = merge([str(p) for p in srcs], nodata=255, method="first")
         crs_out = mosaic_crs if mosaic_crs is not None else TARGET_CRS
-        res_m = abs(float(tr.a))
+        res_m = math.hypot(float(tr.a), float(tr.d))
         pixel_tag = f"{round(res_m)} m" if abs(res_m - round(res_m)) < 1e-6 else f"{res_m:g} m"
         mosaic_prof = {
             "driver": "GTiff",

@@ -54,12 +54,16 @@ def run_tile_inference(
 
     tile_id = meta["tile_id"]
     year = meta["year"]
+    if len(dst_shape) != 2 or dst_shape[0] <= 0 or dst_shape[1] <= 0:
+        raise ValueError(f"dst_shape must be a pair of positive integers, got {dst_shape!r}")
     height, width = dst_shape
     total_pixels = height * width
     if raw_data.shape[0] != total_pixels:
         raise ValueError(
             f"Composite pixel count ({raw_data.shape[0]}) does not match dst_shape {dst_shape} ({total_pixels})"
         )
+    if not np.isfinite(raw_data).all():
+        raise ValueError(f"Composite {timeseries_p.name} contains non-finite values")
 
     out_tif = out_dir / f"{tile_id}_{year}_rice_20m.tif"
     out_meta_json = out_dir / f"{tile_id}_{year}_prediction_metrics.json"
@@ -70,6 +74,8 @@ def run_tile_inference(
             return json.load(f)
 
     model, ch_means, ch_stds, extra = load_checkpoint(model_checkpoint, device=device)
+    if not (np.isfinite(ch_means).all() and np.isfinite(ch_stds).all() and (ch_stds > 0).all()):
+        raise ValueError("Checkpoint normalization stats must have finite ch_means and strictly positive ch_stds")
     # Per-season thresholds chosen on the validation tiles; 0.5 if not calibrated.
     raw_thr = extra.get("thresholds", [0.5, 0.5, 0.5])
     if len(raw_thr) != 3 or not all(0.0 <= float(v) <= 1.0 for v in raw_thr):
@@ -132,8 +138,8 @@ def run_tile_inference(
         if tmp_tif.exists():
             tmp_tif.unlink()
 
-    # Exact projected grid pixel area in hectares (0.04 ha at 20 m x 20 m)
-    pixel_area_ha = abs(float(dst_transform.a) * float(dst_transform.e)) / 10000.0
+    # Exact projected grid pixel area in hectares (0.04 ha at 20 m x 20 m; determinant handles rotated affines)
+    pixel_area_ha = abs(float(dst_transform.determinant)) / 10000.0
     aus_pixels = int(aus.sum())
     aman_pixels = int(aman.sum())
     boro_pixels = int(boro.sum())

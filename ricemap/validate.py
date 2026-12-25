@@ -49,11 +49,14 @@ def calendar_to_bbs_crop_year(calendar_year: int, season: str) -> str:
     Boro is harvested in Apr-May of calendar year Y -> fiscal year (Y-1)-Y.
     Aus (Jul-Aug) and Aman (Nov-Dec) of calendar year Y -> fiscal year Y-(Y+1).
     """
+    if isinstance(calendar_year, bool) or not isinstance(calendar_year, (int, np.integer)) or int(calendar_year) < 1900:
+        raise ValueError(f"calendar_year must be an integer >= 1900, got {calendar_year!r}")
+    yr = int(calendar_year)
     if season not in SEASONS:
         raise ValueError(f"Unknown season {season!r}; expected one of {SEASONS}")
     if season == "Boro":
-        return f"{calendar_year - 1}-{str(calendar_year)[-2:]}"
-    return f"{calendar_year}-{str(calendar_year + 1)[-2:]}"
+        return f"{yr - 1}-{yr % 100:02d}"
+    return f"{yr}-{(yr + 1) % 100:02d}"
 
 
 def build_district_name_map(
@@ -87,11 +90,17 @@ def build_district_name_map(
             "match_status": status,
         })
 
-    df_map = pd.DataFrame(rows)
+    df_map = pd.DataFrame(rows, columns=["geoboundaries_district", "bbs_district", "match_status"])
     if out_csv:
         out_p = Path(out_csv)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        df_map.to_csv(out_p, index=False)
+        tmp_csv = out_p.parent / f".{out_p.name}.{os.getpid()}.tmp"
+        try:
+            df_map.to_csv(tmp_csv, index=False)
+            os.replace(tmp_csv, out_p)
+        finally:
+            if tmp_csv.exists():
+                tmp_csv.unlink()
         print(f"Saved district name map to {out_p}")
 
     return df_map
@@ -105,14 +114,26 @@ def load_bbs_season_totals(bbs_csv_path: str | Path) -> pd.DataFrame:
     in a component row (Barguna HYV Aman 2021-22 reads 19 acres) does not propagate.
     """
     df = pd.read_csv(bbs_csv_path)
+    required = {"district", "season", "year", "table_title", "area_ha"}
+    missing = sorted(required - set(df.columns))
+    if missing:
+        raise ValueError(f"BBS CSV missing required columns: {missing}")
     df["district"] = df["district"].astype(str).str.strip()
     df["season"] = df["season"].astype(str).str.strip()
     df["year"] = df["year"].astype(str).str.strip()
     df = df[df["district"].str.upper() != "BANGLADESH"]
     totals = df[df["table_title"].str.contains("total", case=False, na=False)].copy()
-    if totals["area_ha"].dtype == object or str(totals["area_ha"].dtype) == "str":
-        totals["area_ha"] = totals["area_ha"].astype(str).str.translate(_BENGALI_DIGIT_TRANS)
+    if pd.api.types.is_string_dtype(totals["area_ha"]) or totals["area_ha"].dtype == object:
+        totals["area_ha"] = (
+            totals["area_ha"]
+            .astype(str)
+            .str.translate(_BENGALI_DIGIT_TRANS)
+            .str.replace(",", "", regex=False)
+            .str.strip()
+        )
     totals["area_ha"] = pd.to_numeric(totals["area_ha"], errors="raise")
+    if not np.isfinite(totals["area_ha"]).all() or (totals["area_ha"] < 0).any():
+        raise ValueError("BBS area_ha column contains non-finite or negative values")
     if totals.duplicated(["season", "year", "district"]).any():
         raise ValueError("Expected one printed total row per (season, year, district)")
     return totals[["season", "year", "district", "area_ha"]].reset_index(drop=True)
@@ -191,7 +212,20 @@ def validate_district_predictions(
                 "notes": note,
             })
 
-    df_res = pd.DataFrame(results)
+    val_columns = [
+        "calendar_year",
+        "season",
+        "geoboundaries_district",
+        "bbs_district",
+        "bbs_year",
+        "validatable",
+        "predicted_area_ha",
+        "bbs_area_ha",
+        "diff_ha",
+        "pred_to_bbs_ratio",
+        "notes",
+    ]
+    df_res = pd.DataFrame(results, columns=val_columns)
     if out_csv:
         out_p = Path(out_csv)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -216,31 +250,36 @@ def summarize_validation(df_val: pd.DataFrame) -> pd.DataFrame:
     (Pred = intercept + slope * BBS), RMSE, MAE, WAPE (area-weighted absolute % error),
     and median district absolute % error (MedAPE).
     """
-    valid = df_val[df_val["validatable"].astype(bool) & df_val["bbs_area_ha"].notna()].copy()
+    summary_cols = [
+        "calendar_year",
+        "season",
+        "bbs_year",
+        "n_districts",
+        "mapped_total_ha",
+        "bbs_total_ha",
+        "total_diff_ha",
+        "map_to_bbs_ratio",
+        "pct_bias",
+        "pearson_r",
+        "spearman_rho",
+        "r2",
+        "lin_ccc",
+        "ols_slope",
+        "ols_intercept_ha",
+        "rmse_ha",
+        "mae_ha",
+        "wape_pct",
+        "median_ape_pct",
+    ]
+    if df_val.empty:
+        return pd.DataFrame(columns=summary_cols)
+
+    p_num = pd.to_numeric(df_val["predicted_area_ha"], errors="coerce")
+    b_num = pd.to_numeric(df_val["bbs_area_ha"], errors="coerce")
+    finite_pair = np.isfinite(p_num.to_numpy(dtype=np.float64)) & np.isfinite(b_num.to_numpy(dtype=np.float64))
+    valid = df_val[df_val["validatable"].astype(bool) & finite_pair].copy()
     if valid.empty:
-        return pd.DataFrame(
-            columns=[
-                "calendar_year",
-                "season",
-                "bbs_year",
-                "n_districts",
-                "mapped_total_ha",
-                "bbs_total_ha",
-                "total_diff_ha",
-                "map_to_bbs_ratio",
-                "pct_bias",
-                "pearson_r",
-                "spearman_rho",
-                "r2",
-                "lin_ccc",
-                "ols_slope",
-                "ols_intercept_ha",
-                "rmse_ha",
-                "mae_ha",
-                "wape_pct",
-                "median_ape_pct",
-            ]
-        )
+        return pd.DataFrame(columns=summary_cols)
 
     rows = []
     for (cal_yr, season, bbs_yr), grp in valid.groupby(["calendar_year", "season", "bbs_year"], sort=False):
@@ -267,15 +306,18 @@ def summarize_validation(df_val: pd.DataFrame) -> pd.DataFrame:
         sse = float(np.sum(err**2))
         r2 = 1.0 - sse / sst if sst > 0 else np.nan
 
-        if n >= 2 and var_b > 0 and var_p > 0:
-            reg = stats.linregress(b, p)
-            pearson_r = float(reg.rvalue)
-            ols_slope = float(reg.slope)
-            ols_intercept = float(reg.intercept)
-            spearman_rho = float(stats.spearmanr(b, p).statistic)
+        if n >= 2 and var_b > 0:
             cov_bp = float(np.mean((b - b.mean()) * (p - p.mean())))
+            ols_slope = cov_bp / var_b
+            ols_intercept = float(p.mean() - ols_slope * b.mean())
             ccc_denom = var_b + var_p + float((b.mean() - p.mean()) ** 2)
             lin_ccc = (2.0 * cov_bp) / ccc_denom if ccc_denom > 0 else np.nan
+            if var_p > 0:
+                pearson_r = float(stats.linregress(b, p).rvalue)
+                spearman_rho = float(stats.spearmanr(b, p).statistic)
+            else:
+                pearson_r = np.nan
+                spearman_rho = np.nan
         else:
             pearson_r = np.nan
             ols_slope = np.nan

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -26,22 +27,50 @@ STAC_API_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 COLLECTION_ID = "sentinel-1-rtc"
 
 
-def item_utc_datetime(item: Any) -> datetime | None:
-    """Extract a timezone-aware UTC datetime from a STAC item, if available."""
-    dt = getattr(item, "datetime", None)
-    if dt is None:
-        props = getattr(item, "properties", None) or {}
-        raw = props.get("start_datetime") or props.get("datetime")
-        if isinstance(raw, str):
-            try:
-                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            except ValueError:
-                return None
-    if dt is None:
+def _validate_bbox(bbox: Sequence[float]) -> tuple[float, float, float, float]:
+    if len(bbox) != 4:
+        raise ValueError(f"bbox must have 4 elements [min_lon, min_lat, max_lon, max_lat], got {bbox!r}")
+    min_lon, min_lat, max_lon, max_lat = (float(v) for v in bbox)
+    if not all(math.isfinite(v) for v in (min_lon, min_lat, max_lon, max_lat)):
+        raise ValueError(f"bbox coordinates must be finite, got {bbox!r}")
+    if min_lon >= max_lon or min_lat >= max_lat:
+        raise ValueError(f"bbox must satisfy min < max on both axes, got {bbox!r}")
+    return min_lon, min_lat, max_lon, max_lat
+
+
+def _coerce_utc_datetime(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        dt = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = f"{text[:-1]}+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
         return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def item_utc_datetime(item: Any) -> datetime | None:
+    """Extract a timezone-aware UTC datetime from a STAC item or GeoJSON feature mapping."""
+    if isinstance(item, Mapping):
+        props = item.get("properties") or {}
+        candidates = (item.get("datetime"), props.get("start_datetime"), props.get("datetime"))
+    else:
+        props = getattr(item, "properties", None) or {}
+        candidates = (getattr(item, "datetime", None), props.get("start_datetime"), props.get("datetime"))
+    for raw in candidates:
+        dt = _coerce_utc_datetime(raw)
+        if dt is not None:
+            return dt
+    return None
 
 
 def query_s1_scenes(
@@ -51,6 +80,9 @@ def query_s1_scenes(
     stac_url: str = STAC_API_URL,
 ) -> list[Any]:
     """Query Planetary Computer STAC for Sentinel-1 scenes covering bbox in a year."""
+    min_lon, min_lat, max_lon, max_lat = _validate_bbox(bbox)
+    if isinstance(year, bool) or not isinstance(year, int) or year < 1900:
+        raise ValueError(f"year must be an integer >= 1900, got {year!r}")
     start_date = f"{year}-01-01"
     end_date = f"{year}-12-31"
     datetime_range = f"{start_date}/{end_date}"
@@ -58,7 +90,7 @@ def query_s1_scenes(
     catalog = pystac_client.Client.open(stac_url)
     search = catalog.search(
         collections=[collection],
-        bbox=bbox,
+        bbox=[min_lon, min_lat, max_lon, max_lat],
         datetime=datetime_range,
     )
     items = [it for it in search.items() if item_utc_datetime(it) is not None]
@@ -69,11 +101,12 @@ def query_s1_scenes(
 
 def linear_power_to_db(raw_linear: np.ndarray, min_power: float = 1e-5) -> np.ndarray:
     """Convert linear backscatter power to decibels, clamping positives to min_power (-50 dB)."""
-    if not math.isfinite(min_power) or min_power <= 0:
+    if isinstance(min_power, bool) or not math.isfinite(min_power) or min_power <= 0:
         raise ValueError(f"min_power must be finite and positive, got {min_power!r}")
-    valid_src = np.isfinite(raw_linear) & (raw_linear > 0)
-    db_data = np.full(raw_linear.shape, np.nan, dtype=np.float32)
-    clamped = np.maximum(raw_linear[valid_src], min_power)
+    arr = np.asarray(raw_linear)
+    valid_src = np.isfinite(arr) & (arr > 0)
+    db_data = np.full(arr.shape, np.nan, dtype=np.float32)
+    clamped = np.maximum(arr[valid_src], min_power)
     db_data[valid_src] = 10.0 * np.log10(clamped)
     return db_data
 
@@ -96,23 +129,25 @@ def fetch_s1_band_20m(
     - Converts to dB scale: 10 * log10(power).
     - Reprojects to target grid in dst_crs at 20 m using bilinear resampling.
     """
-    if max_retries < 1:
+    if isinstance(max_retries, bool) or max_retries < 1:
         raise ValueError(f"max_retries must be >= 1, got {max_retries!r}")
+    if dst_width <= 0 or dst_height <= 0:
+        raise ValueError(f"Destination dimensions must be positive, got ({dst_width!r}, {dst_height!r})")
+    min_lon, min_lat, max_lon, max_lat = _validate_bbox(bbox)
     if band not in item.assets:
         return None
 
-    signed = pc.sign(item)
-    url = signed.assets[band].href
-
     for attempt in range(max_retries):
         try:
+            signed = pc.sign(item)
+            url = signed.assets[band].href
             with rasterio.Env(
                 GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
                 CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tiff,.tif",
                 GDAL_HTTP_TIMEOUT="30",
                 GDAL_HTTP_MAX_RETRY="3",
             ), rasterio.open(url) as src:
-                src_bounds = transform_bounds("EPSG:4326", src.crs, bbox[0], bbox[1], bbox[2], bbox[3])
+                src_bounds = transform_bounds("EPSG:4326", src.crs, min_lon, min_lat, max_lon, max_lat)
                 src_win = win_from_bounds(*src_bounds, src.transform)
                 try:
                     src_win_clipped = src_win.intersection(Window(0, 0, src.width, src.height))
@@ -132,9 +167,13 @@ def fetch_s1_band_20m(
                     window=src_win_clipped,
                     out_shape=(out_h, out_w),
                     resampling=Resampling.average,
-                )
+                ).astype(np.float32, copy=False)
+                if src.nodata is not None and not (
+                    isinstance(src.nodata, (float, np.floating)) and np.isnan(src.nodata)
+                ):
+                    raw_linear = np.where(raw_linear == src.nodata, np.nan, raw_linear)
 
-                # Filter valid non-negative values and convert to dB
+                # Filter valid positive finite values and convert to dB
                 db_data = linear_power_to_db(raw_linear)
 
                 # Window affine transform scaled for overview (use @ matmul per affine>=3)

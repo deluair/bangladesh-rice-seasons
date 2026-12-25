@@ -346,3 +346,132 @@ def test_cli_entrypoints_help() -> None:
     ):
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         assert proc.returncode == 0, proc.stderr
+
+
+def test_aggregate_and_mosaic_adversarial_bitmask_empty_geojson_and_duplicates(tmp_path: Path) -> None:
+    """Guard empty GeoJSON, duplicate shapeIDs, undeclared bitmask >7, and duplicate/non-uint8 mosaic inputs."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import build_mosaics
+
+    # 1. Empty GeoJSON returns empty DataFrame with full schema (no KeyError on sort_values)
+    empty_cache = tmp_path / "empty_gb"
+    empty_cache.mkdir()
+    (empty_cache / "BGD_ADM2.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": []}))
+    (empty_cache / "BGD_ADM2_meta.json").write_text(json.dumps({"boundaryLicense": "CC BY 3.0 IGO"}))
+    df_empty = aggregate_rice_area_by_admin([], admin_level="ADM2", year=2022, cache_dir=empty_cache)
+    assert df_empty.empty
+    assert {"unit_name", "shape_id", "mapped_area_ha", "any_rice_area_ha"}.issubset(df_empty.columns)
+
+    # 2. Undeclared bitmask value 255 with nodata=None raises ValueError rather than counting as triple-cropped
+    valid_cache = tmp_path / "valid_gb"
+    _write_cached_admin_geojson(valid_cache, "ADM2")
+    bad_tif = _write_synthetic_prediction_tif(
+        tmp_path / "89.4_24.2_2022_rice_20m.tif", "89.4_24.2", bitmask_val=255, nodata=None, res=1000.0
+    )
+    with pytest.raises(ValueError, match="Unexpected non-nodata bitmask"):
+        aggregate_rice_area_by_admin([bad_tif], admin_level="ADM2", year=2022, cache_dir=valid_cache)
+
+    # 3. Duplicate shapeID in GeoJSON raises ValueError
+    dup_cache = tmp_path / "dup_gb"
+    gj = _write_cached_admin_geojson(dup_cache, "ADM2")
+    gj["features"].append(gj["features"][0])
+    (dup_cache / "BGD_ADM2.geojson").write_text(json.dumps(gj))
+    good_tif = _write_synthetic_prediction_tif(
+        tmp_path / "89.6_24.2_2022_rice_20m.tif", "89.6_24.2", bitmask_val=2, nodata=None, res=1000.0
+    )
+    with pytest.raises(ValueError, match="Duplicate shapeID"):
+        aggregate_rice_area_by_admin([good_tif], admin_level="ADM2", year=2022, cache_dir=dup_cache)
+
+    # 4. build_year_mosaic rejects duplicate tile_id under alias filename and rejects non-uint8 input
+    dup_alias = _write_synthetic_prediction_tif(
+        tmp_path / "tile_89.6_24.2_2022_rice_20m.tif", "89.6_24.2", bitmask_val=4, nodata=None, res=1000.0
+    )
+    with pytest.raises(ValueError, match="Duplicate tile_id"):
+        build_mosaics.build_year_mosaic([good_tif, dup_alias], tmp_path / "dup_out.tif")
+
+    tile = get_tile_by_id("89.4_24.2")
+    grid = tile.get_utm_grid(res=2000.0)
+    int16_tif = tmp_path / "89.4_24.2_int16.tif"
+    with rasterio.open(
+        int16_tif,
+        "w",
+        driver="GTiff",
+        height=grid["height"],
+        width=grid["width"],
+        count=1,
+        dtype="int16",
+        crs=grid["crs"],
+        transform=grid["transform"],
+    ) as dst:
+        dst.write(np.zeros((grid["height"], grid["width"]), dtype=np.int16), 1)
+    with pytest.raises(ValueError, match="Expected uint8"):
+        build_mosaics.build_year_mosaic([int16_tif], tmp_path / "int16_out.tif")
+
+
+def test_validate_adversarial_bengali_digits_commas_empty_and_constant_predictions(tmp_path: Path) -> None:
+    """Handle Bengali digits + commas, empty active predictions, NaN/Inf filtering, constant pred, and century years."""
+    # Century boundaries and invalid years
+    assert calendar_to_bbs_crop_year(2000, "Boro") == "1999-00"
+    assert calendar_to_bbs_crop_year(2099, "Aman") == "2099-00"
+    with pytest.raises(ValueError, match="calendar_year"):
+        calendar_to_bbs_crop_year(True, "Boro")  # type: ignore[arg-type]
+
+    # Bengali digits and thousand commas in BBS CSV parse cleanly
+    bbs_csv = tmp_path / "bbs_bn.csv"
+    pd.DataFrame([
+        {"season": "Boro", "year": "2021-22", "district": "Dhaka", "area_ha": "১২,৩৪৫.৫", "table_title": "Total Boro"},
+        {"season": "Aus", "year": "2022-23", "district": "Dhaka", "area_ha": "1,000.25", "table_title": "Total Aus"},
+    ]).to_csv(bbs_csv, index=False)
+    totals = load_bbs_season_totals(bbs_csv)
+    assert totals.set_index("season")["area_ha"].to_dict() == {"Boro": 12345.5, "Aus": 1000.25}
+
+    # Negative area_ha rejected
+    bad_bbs = tmp_path / "bbs_neg.csv"
+    pd.DataFrame([
+        {"season": "Boro", "year": "2021-22", "district": "Dhaka", "area_ha": -10.0, "table_title": "Total Boro"},
+    ]).to_csv(bad_bbs, index=False)
+    with pytest.raises(ValueError, match="non-finite or negative"):
+        load_bbs_season_totals(bad_bbs)
+
+    # Empty active predictions flow cleanly through validate -> summarize_validation with zero KeyError
+    empty_pred = tmp_path / "empty_pred.csv"
+    pd.DataFrame([
+        {"unit_name": "Dhaka", "pixel_count_total": 0, "aus_area_ha": 0.0, "aman_area_ha": 0.0, "boro_area_ha": 0.0}
+    ]).to_csv(empty_pred, index=False)
+    df_empty_val = validate_district_predictions(empty_pred, bbs_csv, calendar_year=2022)
+    assert df_empty_val.empty
+    assert "validatable" in df_empty_val.columns
+    df_empty_sum = summarize_validation(df_empty_val)
+    assert df_empty_sum.empty
+
+    # Constant predictions + Inf row filtered cleanly: OLS slope=0, intercept=const, CCC=0, r/rho=NaN
+    const_df = pd.DataFrame([
+        {"calendar_year": 2022, "season": "Boro", "bbs_year": "2021-22", "validatable": True,
+         "predicted_area_ha": 50.0, "bbs_area_ha": 100.0},
+        {"calendar_year": 2022, "season": "Boro", "bbs_year": "2021-22", "validatable": True,
+         "predicted_area_ha": 50.0, "bbs_area_ha": 300.0},
+        {"calendar_year": 2022, "season": "Boro", "bbs_year": "2021-22", "validatable": True,
+         "predicted_area_ha": np.inf, "bbs_area_ha": 500.0},
+    ])
+    s_const = summarize_validation(const_df).iloc[0]
+    assert s_const["n_districts"] == 2
+    assert s_const["ols_slope"] == 0.0
+    assert s_const["ols_intercept_ha"] == 50.0
+    assert s_const["lin_ccc"] == 0.0
+    assert np.isnan(s_const["pearson_r"])
+    assert np.isnan(s_const["spearman_rho"])
+
+
+def test_published_validation_econometric_inequalities() -> None:
+    """Verify mathematical identities (|CCC| <= |r| <= 1, MAE <= RMSE, R2 <= r^2) across all published slices."""
+    v22 = pd.read_csv(REPO_ROOT / "results" / "validation_2022.csv")
+    v23 = pd.read_csv(REPO_ROOT / "results" / "validation_2023.csv")
+    summary = summarize_validation(pd.concat([v22, v23], ignore_index=True))
+    assert len(summary) == 4
+    for row in summary.itertuples(index=False):
+        assert abs(row.lin_ccc) <= abs(row.pearson_r) + 1e-4
+        assert abs(row.pearson_r) <= 1.0
+        assert row.mae_ha <= row.rmse_ha + 1e-4
+        assert row.r2 <= row.pearson_r**2 + 1e-4
+        assert row.total_diff_ha == pytest.approx(row.mapped_total_ha - row.bbs_total_ha, abs=0.05)
+        assert row.pct_bias == pytest.approx((row.map_to_bbs_ratio - 1.0) * 100.0, abs=0.05)

@@ -291,3 +291,64 @@ def test_calibrate_preserves_other_seasons_when_one_season_has_zero_positives(tm
     assert extra["thresholds"] == thr
     assert extra["val_iou_at_threshold"][1] > 0.8
     assert extra["val_iou_at_threshold"][2] > 0.8
+
+
+def test_model_and_infer_adversarial_nan_inf_guards_and_cli_leakage(tmp_path: Path) -> None:
+    """Reject NaN split ratios, negative samples_per_epoch, non-finite inputs, invalid ckpts, and CLI tile overlap."""
+    from ricemap.__main__ import main as cli_main
+
+    # NaN ratio must not bypass spatial_tile_split validation
+    with pytest.raises(ValueError, match="finite"):
+        spatial_tile_split(["a", "b", "c"], train_ratio=0.8, val_ratio=float("nan"), test_ratio=0.2)
+
+    # train_model rejects negative samples_per_epoch, non-positive lr, non-finite inputs, and mismatched val pair
+    x_ok = np.zeros((16, 30, 2), dtype=np.float32)
+    y_ok = np.zeros((16, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match="samples_per_epoch"):
+        train_model(BaselineLogisticRegression(), x_ok, y_ok, samples_per_epoch=-4, epochs=1)
+    with pytest.raises(ValueError, match="lr must be"):
+        train_model(BaselineLogisticRegression(), x_ok, y_ok, lr=0.0, epochs=1)
+    with pytest.raises(ValueError, match="non-finite"):
+        x_nan = x_ok.copy()
+        x_nan[0, 0, 0] = np.nan
+        train_model(BaselineLogisticRegression(), x_nan, y_ok, epochs=1)
+    with pytest.raises(ValueError, match="val_data and val_labels"):
+        train_model(BaselineLogisticRegression(), x_ok, y_ok, val_data=x_ok, val_labels=None, epochs=1)
+
+    # save_checkpoint rejects unknown model_type and zero stds
+    means = np.zeros((1, 1, 2), dtype=np.float32)
+    stds_ok = np.ones((1, 1, 2), dtype=np.float32)
+    with pytest.raises(ValueError, match="Unknown model type"):
+        save_checkpoint(BaselineLogisticRegression(), means, stds_ok, "bogus", tmp_path / "b.pt")
+    with pytest.raises(ValueError, match="strictly positive"):
+        save_checkpoint(
+            BaselineLogisticRegression(),
+            means,
+            np.zeros((1, 1, 2), dtype=np.float32),
+            "cnn",
+            tmp_path / "z.pt",
+        )
+
+    # run_tile_inference rejects non-finite composite pixels instead of silently predicting 0
+    ckpt = tmp_path / "ok.pt"
+    save_checkpoint(BaselineLogisticRegression(), means, stds_ok, "logistic_regression", ckpt)
+    tile = get_tile_by_id("89.4_24.2")
+    grid = tile.get_utm_grid(res=3000.0)
+    h, w = grid["height"], grid["width"]
+    bad_comp = np.zeros((h * w, 30, 2), dtype=np.float32)
+    bad_comp[0, 5, 1] = np.nan
+    bad_npz = tmp_path / "89.4_24.2_2022_timeseries.npz"
+    np.savez_compressed(
+        bad_npz,
+        data=bad_comp,
+        dst_crs=grid["crs"],
+        dst_transform=np.array(grid["transform"])[:6],
+        dst_shape=np.array([h, w]),
+        metadata=json.dumps({"tile_id": "89.4_24.2", "year": 2022}),
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        run_tile_inference(ckpt, bad_npz, out_dir=tmp_path / "pred", device=torch.device("cpu"))
+
+    # CLI train subcommand rejects train/val spatial tile overlap
+    with pytest.raises(ValueError, match="Spatial leakage"):
+        cli_main(["train", "--train-tiles", "89.4_24.2,89.6_24.2", "--val-tiles", "89.6_24.2"])

@@ -79,10 +79,19 @@ def fetch_admin_boundaries(
     gj_resp.raise_for_status()
     gj = gj_resp.json()
 
-    with open(meta_file, "w") as f:
-        json.dump(api_meta, f, indent=2)
-    with open(gj_file, "w") as f:
-        json.dump(gj, f, indent=2)
+    tmp_meta = cache_dir / f".{meta_file.name}.{os.getpid()}.tmp"
+    tmp_gj = cache_dir / f".{gj_file.name}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_meta, "w", encoding="utf-8") as f:
+            json.dump(api_meta, f, indent=2)
+        with open(tmp_gj, "w", encoding="utf-8") as f:
+            json.dump(gj, f, indent=2)
+        os.replace(tmp_meta, meta_file)
+        os.replace(tmp_gj, gj_file)
+    finally:
+        for tmp_p in (tmp_meta, tmp_gj):
+            if tmp_p.exists():
+                tmp_p.unlink()
 
     return gj, api_meta
 
@@ -128,6 +137,8 @@ def aggregate_rice_area_by_admin(
         u["shapeID"]: {"Aus": 0, "Aman": 0, "Boro": 0, "any_rice": 0, "total_pixels": 0}
         for u in admin_units
     }
+    if len(counts) != len(admin_units):
+        raise ValueError(f"Duplicate shapeID entries found in {admin_level} boundaries GeoJSON")
     areas: dict[str, dict[str, float]] = {
         u["shapeID"]: {"Aus": 0.0, "Aman": 0.0, "Boro": 0.0, "any_rice": 0.0, "total": 0.0} for u in admin_units
     }
@@ -155,10 +166,18 @@ def aggregate_rice_area_by_admin(
             own = own_cell_mask(tile_id, t_transform, t_shape, crs=TARGET_CRS)
             if src.nodata is not None:
                 own &= data != src.nodata
+            if np.any(data[own] > 7):
+                bad_vals = sorted(int(v) for v in np.unique(data[own & (data > 7)]))
+                raise ValueError(
+                    f"Unexpected non-nodata bitmask values {bad_vals} (> 7) in {tif_p}; "
+                    "expected 0..7 or declared raster nodata"
+                )
             # True ground area of a UTM pixel: projected pixel area (0.04 ha at 20 m)
             # divided by the UTM areal scale factor at the tile centre (0.9992 to 1.0053 across Bangladesh).
             lon0, lat0, lon1, lat1 = parse_tile_id(tile_id)
-            grid_pixel_area_ha = abs(float(t_transform.a) * float(t_transform.e)) / 10000.0
+            grid_pixel_area_ha = abs(float(t_transform.determinant)) / 10000.0
+            if grid_pixel_area_ha <= 0:
+                raise ValueError(f"Degenerate raster transform (zero pixel area) in {tif_p}")
             px_ha = grid_pixel_area_ha / UTM.get_factors((lon0 + lon1) / 2, (lat0 + lat1) / 2).areal_scale
 
             # Unpack bitmask:
@@ -237,7 +256,24 @@ def aggregate_rice_area_by_admin(
             "license": license_field,
         })
 
-    df = pd.DataFrame(rows)
+    agg_columns = [
+        "admin_level",
+        "shape_id",
+        "unit_name",
+        "year",
+        "pixel_count_total",
+        "aus_pixels",
+        "aman_pixels",
+        "boro_pixels",
+        "any_rice_pixels",
+        "mapped_area_ha",
+        "aus_area_ha",
+        "aman_area_ha",
+        "boro_area_ha",
+        "any_rice_area_ha",
+        "license",
+    ]
+    df = pd.DataFrame(rows, columns=agg_columns)
     # Deterministic sort (breaks upazila name ties via shape_id)
     df.sort_values(by=["unit_name", "shape_id"], inplace=True)
     df.reset_index(drop=True, inplace=True)

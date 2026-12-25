@@ -92,10 +92,12 @@ def extract_tile_labels(
             raise FileNotFoundError(f"Label file not found: {label_file}")
 
         with rasterio.open(label_file) as src:
-            # Read boundless window covering tile bounds (padded by 2 source pixels so
+            if src.crs is None:
+                raise ValueError(f"Label raster has no CRS: {label_file}")
+            # Read boundless masked window covering tile bounds (padded by 2 source pixels so
             # 20 m boundary pixels average real adjacent 10 m cells when available).
-            nodata = src.nodata if src.nodata is not None else -128
-            needs_reproj = src.crs is not None and src.crs != rasterio.crs.CRS.from_epsg(4326)
+            # Using masked=True avoids uint8/unsigned fill_value=-128 underflow/wraparound.
+            needs_reproj = src.crs != rasterio.crs.CRS.from_epsg(4326)
             src_bounds = transform_bounds("EPSG:4326", src.crs, *tile.bbox) if needs_reproj else tuple(tile.bbox)
             base_win = win_from_bounds(*src_bounds, src.transform).round_offsets().round_lengths()
             pad = 2
@@ -105,10 +107,15 @@ def extract_tile_labels(
                 width=base_win.width + 2 * pad,
                 height=base_win.height + 2 * pad,
             )
-            src_data = src.read(1, window=src_win, boundless=True, fill_value=nodata)
+            masked_arr = src.read(1, window=src_win, boundless=True, masked=True)
+            src_data = np.asarray(masked_arr.data)
             win_transform = rasterio.windows.transform(src_win, src.transform)
 
-            is_nd = _is_nodata_mask(src_data, nodata)
+            is_nd = np.ma.getmaskarray(masked_arr).copy()
+            if src.nodata is not None:
+                is_nd |= _is_nodata_mask(src_data, src.nodata)
+            elif np.issubdtype(src_data.dtype, np.signedinteger):
+                is_nd |= src_data == -128
             # Map values: 100 -> 1.0 (rice), 0 -> 0.0 (non-rice), nodata -> NaN
             binary_10m = np.where(
                 is_nd,

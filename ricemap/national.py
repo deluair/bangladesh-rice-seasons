@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ricemap.tiles import Tile, generate_national_grid, own_cell_mask
+from ricemap.tiles import TARGET_CRS, Tile, generate_national_grid, own_cell_mask
 
 TRAIN_YEAR = 2017
 YEARS = [2017, 2022, 2023]
@@ -29,6 +29,17 @@ SPAWN = mp.get_context("spawn")
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')} +{(time.time() - T0) / 60:.1f}m] {msg}", flush=True)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        tmp_p.write_text(text, encoding="utf-8")
+        os.replace(tmp_p, path)
+    finally:
+        if tmp_p.exists():
+            tmp_p.unlink()
 
 
 def load_tiles(work: Path, labels_raw: Path) -> list[Tile]:
@@ -74,17 +85,20 @@ def tile_pixels(comp_dir: Path, labels_dir: Path, tile_id: str) -> tuple[np.ndar
     with np.load(comp_dir / f"{tile_id}_{TRAIN_YEAR}_timeseries.npz") as z:
         data = z["data"]
         shape = tuple(int(v) for v in z["dst_shape"])
+        crs = str(z["dst_crs"]) if "dst_crs" in z else TARGET_CRS
         from rasterio.transform import Affine
 
         transform = Affine(*z["dst_transform"])
     with np.load(labels_dir / f"{tile_id}_labels_{TRAIN_YEAR}.npz") as z:
         labels = z["labels"]
         valid = z["valid"].astype(bool)
-    keep = valid & own_cell_mask(tile_id, transform, shape).ravel()
+    keep = valid & own_cell_mask(tile_id, transform, shape, crs=crs).ravel()
     return data[keep], labels[keep]
 
 
 def build_train_set(tile_ids: list[str], comp_dir: Path, labels_dir: Path, per_tile: int, seed: int):
+    if per_tile < 1:
+        raise ValueError(f"per_tile must be >= 1, got {per_tile!r}")
     rng = np.random.default_rng(seed)
     xs, ys = [], []
     for tid in tile_ids:
@@ -92,6 +106,8 @@ def build_train_set(tile_ids: list[str], comp_dir: Path, labels_dir: Path, per_t
             x, y = tile_pixels(comp_dir, labels_dir, tid)
         except FileNotFoundError:
             log(f"train: missing inputs for {tid}, skipped")
+            continue
+        if len(x) == 0:
             continue
         if len(x) > per_tile:
             idx = np.sort(rng.choice(len(x), per_tile, replace=False))
@@ -112,7 +128,10 @@ def evaluate(model_path: Path, tile_ids: list[str], comp_dir: Path, labels_dir: 
     model, means, stds, extra = load_checkpoint(model_path)
     dev = next(model.parameters()).device
     model.eval()
-    thr = torch.tensor(extra.get("thresholds", [0.5, 0.5, 0.5]), dtype=torch.float32, device=dev)
+    raw_thr = extra.get("thresholds", [0.5, 0.5, 0.5])
+    if len(raw_thr) != 3 or not all(0.0 <= float(v) <= 1.0 for v in raw_thr):
+        raise ValueError(f"Expected 3 thresholds in [0, 1], got {raw_thr!r}")
+    thr = torch.tensor(raw_thr, dtype=torch.float32, device=dev)
     cm = {s: {"tp": 0, "fp": 0, "fn": 0, "tn": 0} for s in SEASONS}
     n_pix = 0
     evaluated_tiles = 0
@@ -249,6 +268,11 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0, help="first N tiles only (smoke test)")
     a = ap.parse_args()
 
+    if a.limit < 0:
+        raise ValueError(f"--limit must be >= 0, got {a.limit!r}")
+    if a.procs < 1 or a.threads < 1 or a.per_tile < 1:
+        raise ValueError("--procs, --threads, and --per-tile must all be >= 1")
+
     work = a.work
     comp, lab, models, pred, agg = (work / d for d in ["composites", "labels", "models", "predictions", "aggregates"])
     for d in (comp, lab, models, pred, agg):
@@ -268,7 +292,7 @@ def main() -> None:
     from ricemap.model import spatial_tile_split
 
     splits = spatial_tile_split([t.tile_id for t in tiles], seed=42)
-    (work / "split.json").write_text(json.dumps(splits, indent=1))
+    _write_text_atomic(work / "split.json", json.dumps(splits, indent=1))
 
     if "composite17" in stages:
         done = run_pool(_composite, [(d, TRAIN_YEAR, str(comp), a.threads) for d in tds], a.procs, "composite 2017")
@@ -344,7 +368,7 @@ def main() -> None:
         for name, path in [("cnn", cnn_p), ("logistic_regression", lr_p)]:
             out[name] = evaluate(path, splits["test"], comp, lab)
             log(f"test {name}: " + ", ".join(f"{s} IoU {out[name][s]['iou']}" for s in SEASONS))
-        (work / "test_metrics.json").write_text(json.dumps(out, indent=1))
+        _write_text_atomic(work / "test_metrics.json", json.dumps(out, indent=1))
 
     if "stream" in stages:
         from ricemap.infer import run_tile_inference
@@ -362,8 +386,7 @@ def main() -> None:
                         continue
                     npz = comp / f"{tid}_{yr}_timeseries.npz"
                     with np.load(npz) as z:
-                        (work / "composite_meta").mkdir(exist_ok=True)
-                        (work / "composite_meta" / f"{tid}_{yr}.json").write_text(str(z["metadata"]))
+                        _write_text_atomic(work / "composite_meta" / f"{tid}_{yr}.json", str(z["metadata"]))
                     run_tile_inference(cnn_p, npz, out_dir=pred)
                     if a.delete_composites and yr != TRAIN_YEAR:
                         npz.unlink()

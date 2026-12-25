@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -26,11 +27,11 @@ from ricemap.model import (
     train_model,
 )
 from ricemap.s1 import query_s1_scenes
-from ricemap.tiles import generate_national_grid, get_tile_by_id, own_cell_mask
+from ricemap.tiles import TARGET_CRS, generate_national_grid, get_tile_by_id, own_cell_mask
 from ricemap.validate import summarize_validation, validate_district_predictions
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="ricemap",
         description="National Sentinel-1 seasonal rice mapping pipeline for Bangladesh",
@@ -102,7 +103,7 @@ def main() -> None:
     p_val.add_argument("--out-csv", type=str, default="work/validation_district.csv", help="Output comparison CSV")
     p_val.add_argument("--name-map-csv", type=str, default="work/district_name_map.csv", help="Output name map CSV")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.stage == "tiles":
         tiles = generate_national_grid(boro_label_path=args.labels_path, out_json=args.out)
@@ -138,6 +139,13 @@ def main() -> None:
         val_ids = [t.strip() for t in args.val_tiles.split(",") if t.strip()]
         if not train_ids:
             raise ValueError("At least one training tile ID is required (--train-tiles)")
+        if len(train_ids) != len(set(train_ids)):
+            raise ValueError("Duplicate tile IDs found in --train-tiles")
+        if len(val_ids) != len(set(val_ids)):
+            raise ValueError("Duplicate tile IDs found in --val-tiles")
+        overlap = sorted(set(train_ids) & set(val_ids))
+        if overlap:
+            raise ValueError(f"Spatial leakage: tile(s) present in both --train-tiles and --val-tiles: {overlap}")
 
         def _load_tile_arrays(tid: str) -> tuple[np.ndarray, np.ndarray]:
             c_p = Path(args.comp_dir) / f"{tid}_2017_timeseries.npz"
@@ -147,11 +155,12 @@ def main() -> None:
                 has_grid = "dst_transform" in c_npz and "dst_shape" in c_npz
                 transform = Affine(*c_npz["dst_transform"]) if has_grid else None
                 shape = tuple(int(v) for v in c_npz["dst_shape"]) if has_grid else None
+                crs = str(c_npz["dst_crs"]) if "dst_crs" in c_npz else TARGET_CRS
             with np.load(l_p) as l_npz:
                 labels = l_npz["labels"]
                 valid = l_npz["valid"].astype(bool) if "valid" in l_npz else np.ones(len(labels), dtype=bool)
             if transform is not None and shape is not None:
-                valid = valid & own_cell_mask(tid, transform, shape).ravel()
+                valid = valid & own_cell_mask(tid, transform, shape, crs=crs).ravel()
             return data[valid], labels[valid]
 
         train_data_list = []
